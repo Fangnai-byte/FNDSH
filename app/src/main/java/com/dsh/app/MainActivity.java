@@ -541,8 +541,8 @@ public class MainActivity extends Activity {
                 v -> showLogPanel()));
         list.addView(settingsRow("开源许可", "第三方组件与许可证", "#B5A79D",
                 v -> showNotices()));
-        list.addView(settingsRow("关于 DSHApp", "版本 " + versionText() + " · 本地运行 dsh", "#B5A79D",
-                v -> toast("DSHApp " + versionText() + "\n本地运行 DeepSeek Harness\n所有数据都存在这台手机上")));
+        list.addView(settingsRow("关于 FNDSH", "版本 " + versionText() + " · 本地运行 dsh", "#B5A79D",
+                v -> toast("FNDSH " + versionText() + "\n本地运行 DeepSeek Harness\n所有数据都存在这台手机上")));
 
         ScrollView sv = new ScrollView(this);
         sv.addView(list);
@@ -979,7 +979,7 @@ public class MainActivity extends Activity {
         appendLog("[overlay] 自检: " + (ok ? "已显示" : "没有权限"));
     }
 
-    /** 导出：只打包 .dsh 与工作区，落到系统「下载/DSHApp」。 */
+    /** 导出：只打包 .dsh 与工作区，落到系统「下载/FNDSH」。 */
     private void exportBackup() {
         new Thread(() -> {
             String name = Backup.defaultName();
@@ -989,7 +989,7 @@ public class MainActivity extends Activity {
                 values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
                 values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
                 values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                        android.os.Environment.DIRECTORY_DOWNLOADS + "/DSHApp");
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/FNDSH");
                 android.net.Uri target = getContentResolver()
                         .insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                 if (target == null) throw new IOException("无法在「下载」里创建文件");
@@ -999,7 +999,7 @@ public class MainActivity extends Activity {
                     size = Backup.export(this, out, text -> ui(() -> line(text)));
                 }
                 appendLog("[backup] 导出完成 " + name + " " + (size / 1048576) + " MB");
-                ui(() -> toast("备份已存到 下载/DSHApp/" + name));
+                ui(() -> toast("备份已存到 下载/FNDSH/" + name));
             } catch (Exception e) {
                 appendLog("[backup] 导出失败: " + e);
                 ui(() -> {
@@ -1119,7 +1119,7 @@ public class MainActivity extends Activity {
             appendLog("===== 上次崩溃 =====");
             for (String l : text.split("\n")) appendLog(l);
             appendLog("===== 上次崩溃结束 =====");
-            line("上次启动崩过，日志已展开");
+            line("上次启动崩过，请查看日志");
             setExpanded(true);
         } catch (IOException e) {
             Log.w(TAG, "读崩溃日志失败", e);
@@ -1141,7 +1141,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(true);
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
-        s.setUserAgentString(s.getUserAgentString() + " DSHApp/0.1");
+        s.setUserAgentString(s.getUserAgentString() + " FNDSH/1.0");
         web.setLongClickable(true);
         web.setHapticFeedbackEnabled(false);
         web.setWebViewClient(new WebViewClient() {
@@ -1468,7 +1468,7 @@ public class MainActivity extends Activity {
                 line(text);
                 appendLog(text);
             }));
-            line("DSHApp " + BuildConfig.VERSION_NAME + "：解包完成，启动 dsh web…");
+            line("FNDSH " + BuildConfig.VERSION_NAME + "：解包完成，启动 dsh web…");
             dsh.host = bindHost;
             appendLog("[lan] 绑定 " + bindHost);
             // 注意：这里**不要**再 dsh.stop()。并发 boot 会互杀，导致 onExit→重启的死循环
@@ -1522,7 +1522,7 @@ public class MainActivity extends Activity {
             });
             main.postDelayed(() -> {
                 if (!authSeen) {
-                    line("30 秒内没抓到鉴权链接，日志已展开");
+                    line("30 秒内没抓到鉴权链接，请查看日志");
                     setExpanded(true);
                 }
             }, 30_000);

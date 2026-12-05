@@ -220,6 +220,8 @@ public final class Bootstrap {
         File workspace = new File(root, "root/workspace");
         if (!workspace.isDirectory() && !workspace.mkdirs()) throw new IOException("无法创建 workspace");
         seedProfilePatch(root);
+        ensureShellPathPatch(root, ctx.getApplicationInfo().nativeLibraryDir);   // 必须在 seed 之后：seed 会重写整份 patch
+        ensureBashPathPatch(root);
         installPlugins(ctx, root, status);
         ensureFlockPatch(ctx, root);   // 插件装完可能把补丁覆盖回去
     }
@@ -277,7 +279,7 @@ public final class Bootstrap {
             if (dst.isFile() && dst.length() > 100) {
                 String cur = new String(java.nio.file.Files.readAllBytes(dst.toPath()),
                         java.nio.charset.StandardCharsets.UTF_8);
-                if (cur.contains("fs.link")) return;   // 已经是新版
+                if (cur.contains("SHIM_V2")) return;   // 已经是新版
             }
             File parent = dst.getParentFile();
             if (parent != null && !parent.isDirectory()) parent.mkdirs();
@@ -334,6 +336,72 @@ public final class Bootstrap {
      * 这个模块级的解析一旦抛错，**整个 import 就失败**，后面任何 env 覆盖都轮不到执行。
      * 所以直接把它换成一个只读环境变量的版本（这个包只存在于 App 内部，不存在兼容问题）。
      */
+    /**
+     * dsh 的 bash 工具默认 spawn 名为 `bash` 的程序（走 PATH），而 PATH 里只有
+     * /data 下的脚本 —— App 域不允许 exec /data 里的文件，只会得到 EACCES。
+     * 唯一能执行的位置是 nativeLibraryDir，所以把 terminal-bash 的 shellPath
+     * 显式指到 <nativeDir>/libbash.so。
+     */
+    /**
+     * bash 工具（不是持久终端）在 dsh-bash-local / dsh-bash-sandbox 里写死了 `"bash"`，
+     * 最终走 execvp 按 PATH 解析到 /usr/bin/bash（/data 里的脚本），App 域 exec 不了 → EACCES。
+     * 这里把那两个字面量换成 `process.env.DSHAPP_BASH || "bash"`，
+     * 由 Dsh.applyEnv 把 DSHAPP_BASH 指到 nativeLibraryDir/libbash.so。
+     */
+    static void ensureBashPathPatch(File root) {
+        String base = "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/";
+        String[][] jobs = {
+                {base + "dsh-bash-local/lib/index.js", "\"bash\",\n\t\t\t\"-c\""},
+                {base + "dsh-bash-sandbox/lib/index.js", "\"bash\",\n\t\t\t\"-c\""},
+        };
+        for (String[] job : jobs) {
+            File f = new File(root, job[0]);
+            if (!f.isFile()) continue;
+            try {
+                String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                // 已经打过 bash 路径补丁的，也要补上 source 注入（不能直接 continue）
+                String patched = cur.replace("\t\t\t\"bash\",",
+                        "\t\t\t(process.env.DSHAPP_BASH || \"bash\"),");
+                // BASH_ENV 这个 bionic bash 不认，改成显式 source 初始化脚本
+                patched = patched.replace("\"-c\",\n\t\t\tcommand",
+                        "\"-c\",\n\t\t\t(process.env.DSHAPP_INIT ? \"source \" + process.env.DSHAPP_INIT + \"; \" : \"\") + command");
+                patched = patched.replace("\"-c\",\n\t\t\tspec.command",
+                        "\"-c\",\n\t\t\t(process.env.DSHAPP_INIT ? \"source \" + process.env.DSHAPP_INIT + \"; \" : \"\") + spec.command");
+                if (patched.equals(cur)) continue;
+                java.nio.file.Files.write(f.toPath(), patched.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                Log.i("FNDSH", "bash 路径已改成 DSHAPP_BASH: " + job[0]);
+            } catch (Exception e) {
+                Log.w("FNDSH", "bash 补丁失败 " + job[0] + ": " + e);
+            }
+        }
+    }
+
+    static void ensureShellPathPatch(File root, String nativeDir) {
+        File bash = new File(nativeDir, "libbash.so");
+        if (!bash.isFile()) return;
+        File patch = new File(root, "root/.dsh/profiles/web/cordis.patch.yml");
+        try {
+            String cur = patch.isFile()
+                    ? new String(java.nio.file.Files.readAllBytes(patch.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8)
+                    : "";
+            String want = bash.getAbsolutePath();
+            if (cur.contains(want) && cur.contains("terminal-bash")) return;
+            String nl = String.valueOf((char) 10);
+            StringBuilder sb = new StringBuilder(cur);
+            if (sb.length() > 0 && sb.charAt(sb.length() - 1) != (char) 10) sb.append(nl);
+            sb.append("# Android：bash 只能从 nativeLibraryDir 执行，PATH 里的脚本会 EACCES").append(nl);
+            sb.append("- id: terminal-bash").append(nl);
+            sb.append("  config:").append(nl);
+            sb.append("    shellPath: ").append(want).append(nl);
+            java.nio.file.Files.write(patch.toPath(), sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i("FNDSH", "terminal-bash shellPath -> " + want);
+        } catch (Exception e) {
+            Log.w("FNDSH", "shellPath 补丁失败: " + e);
+        }
+    }
+
     static void ensureRgPatch(Context ctx, File root) {
         File f = new File(root,
                 "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules"
@@ -365,7 +433,7 @@ public final class Bootstrap {
         File profile = new File(root, "root/.dsh/profiles/web");
         File modules = new File(profile, "node_modules");
         if (!modules.isDirectory() && !modules.mkdirs()) throw new IOException("无法创建 profile node_modules");
-        File marker = new File(profile, ".dshapp-plugins-v16");
+        File marker = new File(profile, ".dshapp-plugins-v20");
         if (marker.isFile()) return;
 
         status.onStage("安装界面插件：移动端适配 / 余额面板 / 深空主题");

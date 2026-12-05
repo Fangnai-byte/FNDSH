@@ -68,7 +68,7 @@ public final class Dsh {
 
         boolean bareMusl = bareMuslMode(ctx);
         boolean bare = bareMusl || bareMode(ctx);
-        if (bare) { wrapElfBinaries(ctx, root, nativeDir); selfCheckExec(ctx, root, nativeDir); }   // W^X：把 ELF 换成脚本
+        if (bare) { wrapElfBinaries(ctx, root, nativeDir); selfCheckExec(ctx, root, nativeDir); selfCheckSpawn(ctx, root, nativeDir); }   // W^X：把 ELF 换成脚本
  ensureBinshim(ctx, root, nativeDir);
         List<String> cmd;
         if (bareMusl) {
@@ -173,25 +173,30 @@ public final class Dsh {
     static void ensureBinshim(Context ctx, File root, String nativeDir) throws IOException {
         File dir = new File(root, "root/binshim");
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create binshim");
-        String r = root.getAbsolutePath();
-        String libs = r + "/lib/aarch64-linux-gnu:" + r + "/usr/lib/aarch64-linux-gnu:" + r + "/lib";
-        String loader = nativeDir + "/libld.so";
-        String[][] items = {
-                {"bash", pick(r + "/bin/bash")},
-                {"sh", pick(r + "/bin/sh")},
-                {"node", pick(r + "/usr/local/bin/node")},
-                {"dsh", r + "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"},
+        // App 域不允许 exec /data 下的**脚本**，但允许 exec nativeLibraryDir 里的二进制。
+        // 所以这里一律建软链，不写 "#!/system/bin/sh + exec libld.so" 那种脚本。
+        String[][] links = {
+                {"bash", nativeDir + "/libbash.so"},      // bionic bash，位于可执行目录
+                {"node", nativeDir + "/libnode.so"},      // bionic node，同上
+                {"sh", "/system/bin/sh"},                 // toybox sh
+                {"rg", nativeDir + "/librg.so"},          // bionic ripgrep
+                {"git", nativeDir + "/libgit.so"},        // bionic git（仅本地操作，push/pull 需要 libexec 里的 helper）
         };
-        for (String[] it : items) {
-            File f = new File(dir, it[0]);
-            String body = "#!/system/bin/sh\n"
-                    + "exec " + loader + " --library-path " + libs
-                    + " " + it[1] + " \"$@\"\n";
-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
-                out.write(body.getBytes(StandardCharsets.UTF_8));
+        for (String[] l : links) {
+            File target = new File(l[1]);
+            if (!target.isFile()) continue;
+            File link = new File(dir, l[0]);
+            try {
+                if (link.exists() || java.nio.file.Files.isSymbolicLink(link.toPath())) link.delete();
+                java.nio.file.Files.createSymbolicLink(link.toPath(), target.toPath());
+            } catch (Exception ignored) {
             }
-            f.setExecutable(true, false);
-            f.setReadable(true, false);
+        }
+        // dsh 是个 JS 文件，没法当可执行文件；留个提示文件，别让人误以为能直接跑
+        File dshNote = new File(dir, "dsh");
+        try {
+            if (dshNote.exists() || java.nio.file.Files.isSymbolicLink(dshNote.toPath())) dshNote.delete();
+        } catch (Exception ignored) {
         }
     }
 
@@ -302,6 +307,115 @@ public final class Dsh {
     }
 
     /** bare mode argv: bionic node + dsh bin.js. */
+    /** 诊断：App 域里跑一次 libgit.so --version（files/dbg-git 存在时）。 */
+    static void selfCheckGit(Context ctx, String nativeDir) {
+        if (!new File(ctx.getFilesDir(), "dbg-git").isFile()) return;
+        try {
+            String tmp = new File(ctx.getFilesDir(), "tmp/gittest").getAbsolutePath();
+            new File(tmp).mkdirs();
+            String[][] runs = {
+                    {"--version"},
+                    {"init"},
+                    {"status", "--short"},
+            };
+            for (String[] args : runs) {
+                java.util.List<String> cmd = new java.util.ArrayList<>();
+                cmd.add(nativeDir + "/libgit.so");
+                for (String a : args) cmd.add(a);
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.redirectErrorStream(true);
+                pb.directory(new File(tmp));
+                pb.environment().put("LD_LIBRARY_PATH", nativeDir);
+                pb.environment().put("HOME", ctx.getFilesDir() + "/tmp");
+                Process pr = pb.start();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = pr.getInputStream().read(buf)) > 0) bos.write(buf, 0, n);
+                pr.waitFor();
+                String out = bos.toString("UTF-8").trim();
+                try (java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                        new File(ctx.getFilesDir(), "app.log"), true)) {
+                    fo.write(("[git-test] " + String.join(" ", args) + " exit=" + pr.exitValue()
+                            + " " + out.replace((char) 10, '|') + (char) 10)
+                            .getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Exception e) {
+            Log.w("FNDSH", "git 自检失败 " + e);
+        }
+    }
+
+    /** 把 assets/git-js.mjs 铺到 <root>/root/git-js.mjs（git 远程操作走纯 JS）。 */
+    static void ensureGitJs(Context ctx, File root) {
+        File dst = new File(root, "root/git-js.mjs");
+        try {
+            String cur = dst.isFile()
+                    ? new String(java.nio.file.Files.readAllBytes(dst.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8)
+                    : "";
+            if (cur.contains("GITJS_V3")) return;
+            try (java.io.InputStream in = ctx.getAssets().open("git-js.mjs");
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[1 << 13];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+        } catch (Exception e) {
+            Log.w("FNDSH", "git-js 写入失败 " + e);
+        }
+    }
+
+    /** 生成 <root>/root/bash-init.sh：给 dsh 的 bash 工具提供 npm/pnpm/npx 函数。 */
+    static void ensureBashEnv(File root, String nativeDir) {
+        File out = new File(root, "root/bash-init.sh");
+        String r = root.getAbsolutePath();
+        String nl = String.valueOf((char) 10);
+        String q = String.valueOf((char) 34);
+        StringBuilder b = new StringBuilder();
+        b.append("# 由 App 生成：非交互 bash 的 BASH_ENV").append(nl);
+        b.append("if [ -n ").append(q).append("$DSHAPP_NODE").append(q).append(" ]; then").append(nl);
+        b.append("  npm()  { ").append(q).append("$DSHAPP_NODE").append(q).append(" ")
+                .append(q).append(r).append("/usr/local/lib/node_modules/npm/bin/npm-cli.js").append(q)
+                .append(" ").append(q).append("$@").append(q).append("; }").append(nl);
+        b.append("  npx()  { ").append(q).append("$DSHAPP_NODE").append(q).append(" ")
+                .append(q).append(r).append("/usr/local/lib/node_modules/npm/bin/npx-cli.js").append(q)
+                .append(" ").append(q).append("$@").append(q).append("; }").append(nl);
+        b.append("  pnpm() { ").append(q).append("$DSHAPP_NODE").append(q).append(" ")
+                .append(q).append(r).append("/usr/local/lib/deepseekharness-pnpm/bin/pnpm.cjs").append(q)
+                .append(" ").append(q).append("$@").append(q).append("; }").append(nl);
+        b.append("  git() {").append(nl);
+        b.append("    case ").append(q).append("$1").append(q).append(" in").append(nl);
+        b.append("      clone|pull|push|fetch) ").append(q).append("$DSHAPP_NODE").append(q).append(" ")
+                .append(q).append(r).append("/root/git-js.mjs").append(q).append(" ").append(q).append("$@").append(q).append(" ;;").append(nl);
+        b.append("      *) command git ").append(q).append("$@").append(q).append(" ;;").append(nl);
+        b.append("    esac").append(nl);
+        b.append("  }").append(nl);
+        b.append("  if [ ! -d ").append(q).append("$HOME/.fndsh/node_modules/isomorphic-git").append(q).append(" ]; then").append(nl);
+        b.append("    (npm install --prefix ").append(q).append("$HOME/.fndsh").append(q)
+                .append(" isomorphic-git --no-audit --no-fund >/dev/null 2>&1) || true").append(nl);
+        b.append("  fi").append(nl);
+        b.append("fi").append(nl);
+        b.append("# 根文件系统只读，/tmp 不存在；统一给一个可写临时目录").append(nl);
+        b.append("export TMPDIR=$HOME/.fndsh/tmp").append(nl);
+        b.append("mkdir -p ").append(q).append("$TMPDIR").append(q).append(nl);
+        b.append("export GIT_TEMPLATE_DIR=$HOME/.fndsh/git-templates").append(nl);
+        b.append("if [ ! -d ").append(q).append("$GIT_TEMPLATE_DIR").append(q).append(" ]; then mkdir -p ").append(q).append("$GIT_TEMPLATE_DIR").append(q).append("; fi").append(nl);
+        b.append("export GIT_CONFIG_GLOBAL=").append(q).append("$HOME/.fndsh/gitconfig").append(q).append(nl);
+        b.append("if [ ! -f ").append(q).append("$GIT_CONFIG_GLOBAL").append(q).append(" ]; then").append(nl);
+        b.append("  mkdir -p ").append(q).append("$HOME/.fndsh").append(q).append(nl);
+        b.append("  printf ").append(q)
+                .append("[init]\\n\\tdefaultBranch = main\\n[user]\\n\\tname = dsh-agent\\n\\temail = dsh@localhost\\n")
+                .append(q).append(" > ").append(q).append("$GIT_CONFIG_GLOBAL").append(q).append(nl);
+        b.append("fi").append(nl);
+        try (java.io.FileOutputStream fo = new java.io.FileOutputStream(out)) {
+            fo.write(b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            Log.w("FNDSH", "bash-init 写入失败 " + e);
+        }
+    }
+
+
     static List<String> bareArgv(File root, String nativeDir, String host) {
         String r = root.getAbsolutePath();
         List<String> cmd = new ArrayList<>();
@@ -385,6 +499,52 @@ public final class Dsh {
         }
     }
 
+    /**
+     * 诊断：在 App 自己的进程域里用 node 的 child_process.spawn 起 bash，
+     * 把真实 errno 打进 app.log。只在 files/dbg-spawn 存在时执行。
+     */
+    static void selfCheckSpawn(Context ctx, File root, String nativeDir) {
+        File flag = new File(ctx.getFilesDir(), "dbg-spawn");
+        if (!flag.isFile()) return;
+        String r = root.getAbsolutePath();
+        String r2 = r;
+        String nd = nativeDir;
+        String nd2 = nativeDir;
+        String nd3 = nativeDir;
+        String code = "const{spawn}=require('node:child_process');"
+                + "const env=Object.assign({},process.env,{PATH:'/system/bin:/system/xbin'});"
+                + "const p=spawn('" + nd3 + "/libbash.so',['-c','ls -1 / | head -3; echo ---; which ls; grep -c . /proc/version; echo TOOLBOX-OK'],{env:env});"
+                + "p.on('error',e=>console.log('ERR '+e.code));"
+                + "p.stdout.on('data',d=>console.log('[out] '+String(d).trim().replace(/\\n/g,' | ')));"
+                + "p.stderr.on('data',d=>console.log('[err] '+String(d).trim().slice(0,200)));"
+                + "p.on('close',c=>console.log('[exit] '+c));";
+        try {
+            java.util.List<String> cmd = new java.util.ArrayList<>();
+            cmd.add(nativeDir + "/libnode.so");
+            cmd.add("-e");
+            cmd.add(code);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            pb.environment().put("PATH", r + "/root/binshim:" + r + "/usr/local/bin:/system/bin");
+            pb.environment().put("HOME", r + "/root");
+            pb.environment().put("LD_LIBRARY_PATH", nativeDir);
+            pb.directory(new File(r, "root"));
+            Process pr = pb.start();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = pr.getInputStream().read(buf)) > 0) bos.write(buf, 0, n);
+            pr.waitFor();
+            String out = bos.toString("UTF-8").trim();
+            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                    new File(ctx.getFilesDir(), "app.log"), true)) {
+                fo.write(("[spawn-test] " + out.replace('\n', '|') + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Log.w("FNDSH", "spawn 自检失败 " + e);
+        }
+    }
+
     /** proot 的命令行（dsh 与终端页共用）。 */
     static List<String> buildArgv(Context ctx, File root, String nativeDir, String guestCommand) {
         List<String> cmd = new ArrayList<>();
@@ -454,16 +614,32 @@ public final class Dsh {
                 + (use3 ? "/libprootloader3.so" : (use2 ? "/libprootloader2.so" : "/libprootloader.so")));
         env.put("PROOT_L2S_DIR", new File(root, ".l2s").getAbsolutePath());
         if (bareMode(ctx) || bareMuslMode(ctx)) {
+            ensureBashEnv(root, ctx.getApplicationInfo().nativeLibraryDir);
+            ensureGitJs(ctx, root);
+            selfCheckGit(ctx, ctx.getApplicationInfo().nativeLibraryDir);
             String r = root.getAbsolutePath();
             env.put("HOME", r + "/root");
             env.put("DSH_HOME", r + "/root/.dsh");
             env.put("TMPDIR", r + "/tmp");
-            env.put("PATH", r + "/root/binshim:" + r + "/usr/local/bin:" + r + "/usr/bin:"
-                    + r + "/bin:" + r + "/usr/sbin:" + r + "/sbin:/system/bin:/system/xbin");
+            // /system/bin 放最前：Android 自带的 toybox 提供 ls/cat/grep/sed/tar/find 等，
+            // 这些在 App 域能执行；而 rootfs 里的 /usr/bin/* 是 glibc 程序，
+            // 既 exec 不了（/data 下的脚本 EACCES），跑起来也会被 seccomp 杀（SIGSYS）。
+            env.put("PATH", "/system/bin:/system/xbin:"
+                    + r + "/root/binshim:" + r + "/usr/local/bin:" + r + "/usr/bin:"
+                    + r + "/bin:" + r + "/usr/sbin:" + r + "/sbin");
             // bionic 工具（librg.so 等）的依赖库都在 nativeLibraryDir，必须给它搜索路径
             env.put("LD_LIBRARY_PATH", nativeDir);
             Bootstrap.ensureFlockPatch(ctx, root);   // 兜底：插件重装会盖回原版
             env.put("DSHAPP_BRIDGE_TOKEN", r + "/root/.dsh/.bridge_token");
+            java.io.File bionicBash = new java.io.File(nativeDir, "libbash.so");
+            if (bionicBash.isFile()) env.put("DSHAPP_BASH", bionicBash.getAbsolutePath());
+            java.io.File bionicNode = new java.io.File(nativeDir, "libnode.so");
+            if (bionicNode.isFile()) env.put("DSHAPP_NODE", bionicNode.getAbsolutePath());
+            java.io.File bashInit = new java.io.File(r, "root/bash-init.sh");
+            if (bashInit.isFile()) {
+                env.put("BASH_ENV", bashInit.getAbsolutePath());
+                env.put("DSHAPP_INIT", bashInit.getAbsolutePath());   // dsh 的 bash 工具会 source 它
+            }
             java.io.File bionicRg = new java.io.File(nativeDir, "librg.so");
             if (bionicRg.isFile()) env.put("DSHAPP_RG", bionicRg.getAbsolutePath());
             java.io.File dnsShim = new java.io.File(r, "root/dns-shim.js");
@@ -483,7 +659,6 @@ public final class Dsh {
             env.put("DSH_CONFIRM", "0");
             env.put("BROWSER", "true");
             env.put("TERM", "xterm-256color");
-            env.put("BASH_ENV", "");
             return;      // bare 模式不需要 proot 的那些环境
         }
         env.put("HOME", "/root");
