@@ -2,17 +2,6 @@
 
 在 Android 手机上本地跑 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的外壳
 
-dsh 的 node 进程就在手机里，不经过中转服务器，会话数据留在本机 · 我这台机器跑了几个月，日常够用，坑也记在下面
-
-## 它是怎么搭的
-
-四层，从下往上
-
-1. 内置运行时解包到 App 私有目录（bionic 版 node + dsh + 全部依赖）
-2. 起 dsh 自己的 web 服务，默认绑 `127.0.0.1:3080`
-3. WebView 显示界面，注入一点 CSS/JS 做手机端适配（毛玻璃、暖色、抽屉）
-4. 原生外壳包在外面：启动页、悬浮菜单、系统悬浮条、终端、备份、日志
-
 ## 包名
 
 `com.fndsh.app` · 和早期的 `com.dsh.app` 是两个应用，数据不互通，换包用「导出备份 / 导入备份」搬
