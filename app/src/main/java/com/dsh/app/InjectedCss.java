@@ -220,7 +220,7 @@ final class InjectedCss {
                 .append("if(el.parentElement&&el.parentElement.closest&&el.parentElement.closest('.dshapp-msg'))return;")   // 嵌套的跳过，避免叠多层
                 .append("if(el.offsetHeight<2){skipped++;return;}")
                 .append("if(!el.innerText||!el.innerText.trim()){skipped++;return;}")
-                .append("if(el.offsetHeight>window.innerHeight*1.1){skipped++;return;}")
+                .append("if(el.offsetHeight>window.innerHeight*2.5){skipped++;return;}")
                 .append("if(el.querySelector('[class*=\"_userRow\"]')){skipped++;return;}")   // 用户消息不要玻璃                                                            // 只排除真正隐藏的
 
                 .append("el.classList.add('dshapp-msg');}")
