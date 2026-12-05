@@ -4,17 +4,17 @@
 
 # FNDSH（手机上跑 dsh）
 
-把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 打包成 Android APK · 内置 bash、node、python、git 一整套工具
+DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不上传数据
 
 ## 功能
 
-- **本地运行**：dsh 的 node 进程就在手机里，数据不出设备
-- **自带工具链**：`bash` `node` `npm` `pnpm` `python3` `git` `jq` `make` `file` `rg` 开箱可用
-- **git 全流程**：本地命令走原生 git，`clone` / `pull` / `push` 走纯 JS 实现
-- **会话列表**：直接读 dsh 的 `session/list` 接口，不靠页面抓取
-- **局域网访问**：绑到指定网卡，电脑用带 token 的链接就能进，用完能一键关掉
+- **本地运行**：node 进程跑在手机上，会话记录存在 App 私有目录
+- **常用命令已内置**：`bash` `node` `npm` `pnpm` `python3` `git` `jq` `make` `file` `rg`，装完直接能调
+- **git 可用**：本地命令用原生 git，`clone` `pull` `push` 用 JS 实现（原生版要 exec 外部程序，沙箱不允许）
+- **会话列表**：读 dsh 的 `session/list` 接口，不依赖侧栏是否展开
+- **局域网访问**：绑到指定网卡后，电脑用带 token 的链接打开；不用了点「关闭局域网」
 - **悬浮条**：生成时在屏幕顶部滚当前输出，多个会话只跟最先说话的那个
-- **备份**：一键打包工作区到 `下载/FNDSH/`，换机导回去即可
+- **备份**：把工作区打成 zip 放在 `下载/FNDSH/`，换机后导入
 - **界面适配**：深色暖调、毛玻璃卡片、手机端布局
 
 ## 前置条件
