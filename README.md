@@ -51,14 +51,14 @@ token 每次重启 dsh 都会变，换网后 IP 也会变，两样都得重新�
 
 ## 数据在哪
 
-全在 App 私有目录，卸载就没了
+全在 App 私有目录
 
 ```
 /data/data/com.fndsh.app/files/linux/ubuntu/root/   ← 工作区和配置
 /data/data/com.fndsh.app/files/linux/ubuntu/        ← 内置运行时（node + dsh + 依赖）
 ```
 
-## 已知的坑
+## 注意
 
 最主要的一个：**不能执行 shell 命令** · dsh 的 `bash`、`glob`、`grep` 都要起外部进程，Android 的 App 沙箱不让这么启动 glibc 程序 · 读文件、写文件、聊天都正常
 
