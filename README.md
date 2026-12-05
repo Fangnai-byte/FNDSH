@@ -10,11 +10,11 @@
 
 - Android 10 以上（`minSdk 30`），arm64
 - 从 Releases 下 `FNDSH-x.y.z-debug.apk`
-- 首次启动要解包运行时，两三分钟，这段时间别切走
+- 首次启动要解包运行时，两三分钟
 
 ## 装完能干什么
 
-装上就是一个完整的本地开发环境，agent 可以在手机上：
+一个完整的本地agent
 
 - 跑 node 脚本、npm 装依赖、跑 `npm run`
 - 跑 python 脚本（含 sqlite3、ssl）
@@ -31,7 +31,7 @@ jq --version
 git clone https://github.com/octocat/Hello-World demo
 ```
 
-限制只有一条：Ubuntu 自带的那些 glibc 程序跑不了，已经逐个换成 Android 原生版本
+**注意Ubuntu 自带的那些 glibc 程序跑不了，已经逐个换成 Android 原生版本**
 
 ### 权限
 
