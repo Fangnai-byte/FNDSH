@@ -6,8 +6,6 @@
 
 在 Android 手机上本地跑 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的外壳
 
-dsh 的 node 进程就跑在手机里，不经过中转服务器，会话数据留在本机
-
 ## 安装
 
 - Android 10 以上（`minSdk 30`），arm64
