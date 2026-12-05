@@ -6,6 +6,8 @@
 
 在 Android 手机上本地跑 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的外壳
 
+dsh 的 node 进程就跑在手机里，不经过中转服务器，会话数据留在本机
+
 ## 安装
 
 - Android 10 以上（`minSdk 30`），arm64
@@ -27,21 +29,39 @@
 
 启动页右下角也有「设置」
 
+### 工具链
+
+App 内置了这些命令，agent 可以直接调用：
+
+| 命令 | 来源 | 备注 |
+|---|---|---|
+| `bash` `sh` | bionic bash + toybox | 支持嵌套 `bash -c` |
+| `node` `npm` `npx` `pnpm` | bionic node 24 | `npm run` 可用 |
+| `python3` | bionic Python 3.14 | 含 sqlite3、ssl、json |
+| `git` | bionic git 2.56 | 本地命令原生，clone/pull/push 走纯 JS |
+| `rg` | bionic ripgrep | 搜索 |
+| `jq` `make` `file` | bionic | - |
+| `ls` `cat` `grep` `sed` `awk` `tar` `curl` `chmod` … | Android toybox | 系统自带 |
+
+`git` 首次提交不用配身份，默认是 `dsh-agent <dsh@localhost>`
+
+临时目录默认 `$HOME/.fndsh/tmp`，因为根文件系统只读，`/tmp` 不存在
+
 ### 局域网
 
 **默认不开**，只绑本机回环 · 点菜单里的「局域网地址」才会绑到具体网卡，绑完会重启 dsh
 
 dsh 不接受 `0.0.0.0`，所以必须显式选一个网卡地址
 
-绑好之后弹窗里给的是**带 token 的完整链接**，同网段的电脑粘进浏览器就能进 · 直接输 `IP:3080` 会看到 `web authentication required`，那是缺 token，不是坏了
+绑好之后弹窗给的是**带 token 的完整链接**，同网段的电脑粘进浏览器就能进 · 直接输 `IP:3080` 会看到 `web authentication required`，那是缺 token，不是坏了
 
-token 每次重启 dsh 都会变，换网后 IP 也会变，两样都得重新取
+token 每次重启 dsh 都会变，换网后 IP 也会变 · 不想让别人连了就点「关闭局域网」
 
 ### 悬浮条
 
 生成中在屏幕顶部滚一行当前输出，生成完自动收起
 
-同时跑多个会话时只显示**先开始的那个**，后来者不会抢 · 占用的会话发完 `done`，或者 6 秒没更新，才让给下一个
+同时跑多个会话时只显示先开始的那个，后来者不会抢
 
 ### 备份
 
@@ -51,54 +71,42 @@ token 每次重启 dsh 都会变，换网后 IP 也会变，两样都得重新�
 
 ## 数据在哪
 
-全在 App 私有目录
+全在 App 私有目录，卸载就没了
 
 ```
 /data/data/com.fndsh.app/files/linux/ubuntu/root/   ← 工作区和配置
-/data/data/com.fndsh.app/files/linux/ubuntu/        ← 内置运行时（node + dsh + 依赖）
+/data/data/com.fndsh.app/files/linux/ubuntu/        ← 内置运行时
 ```
 
-## 注意
+## 已知限制
 
-最主要的一个：**不能执行 shell 命令** · dsh 的 `bash`、`glob`、`grep` 都要起外部进程，Android 的 App 沙箱不让这么启动 glibc 程序 · 读文件、写文件、聊天都正常
-
-绕过方案试过一圈：把 ELF 包成脚本、换符号链接、走 proot，每次都在「App 域 exec 被拒」这里撞墙 · 现在的方向是把常用命令换成 bionic 版，ripgrep 已经编好打进 APK，bash 的依赖链还没收尾
-
-另外两个小问题：局域网模式下手机得留在后台活着（有前台服务，厂商省电策略该杀还是杀）；主题是靠覆盖 dsh 的颜色令牌实现的，dsh 升版新增组件时要补一轮
+- **rootfs 里的 glibc 程序跑不了** · App 沙箱会直接杀掉（SIGSYS），所以 Ubuntu 自带的命令得逐个换成 Android 原生版本，已经换完 bash/node/python/git/jq/make/file 这一批
+- 目标目录必须在可写区（工作区或 `$TMPDIR`），`/tmp` 不存在
+- 局域网模式下手机要留在后台活着，厂商省电策略该杀还是杀
 
 ## 构建
 
-要 JDK 21、Android SDK（compileSdk 37）和 NDK r27
+需要 JDK 21、Android SDK（compileSdk 37）、NDK r27
 
 ```bash
 export JAVA_HOME=/path/to/jdk-21
 ./gradlew :app:assembleDebug
 ```
 
-产物在 `app/build/outputs/apk/debug/app-debug.apk`，约 438 MB · 体积几乎全是内置运行时，代码本身很小
+运行时资产体积过大，没有放进仓库 · 想自己出包，直接用 Release 里的 APK 更省事
 
-### 打包了什么
-
-| 资产 | 内容 |
-|---|---|
-| `dsh-runtime.bin` | bionic node + dsh + 全部 npm 依赖（tar.gz） |
-| `android-addons.tgz` | 用 NDK 编的 `aarch64-linux-android` 原生 addon |
-| `plugins.bin` | 5 个界面插件 |
-| `dns-shim.js` | DNS 垫片，外加把 `fs.link` 降级成 rename |
-| `flock-patched.js` | 让 `@deepseek-ai/node-addon-system` 认 android |
-| `jniLibs/librg.so` 等 | bionic 版 ripgrep 及其依赖 |
-| `THIRD-PARTY-NOTICES.md` | 538 个第三方组件声明 |
+签名：仓库里不含 keystore，构建时在 `gradle.properties` 里写 `fndsh.storeFile` / `storePassword` / `keyAlias` / `keyPassword`；不写就用 debug 签名
 
 ## 许可
 
-App 自己的代码是 MIT，见 `LICENSE`
+App 代码是 MIT，见 [LICENSE](LICENSE)
 
-第三方组件的许可列在 `THIRD-PARTY-NOTICES.md`，App 菜单的「开源许可」也能直接看 · 里面包含一份未修改的 Ubuntu 24.04 基础系统（GPL/LGPL 等），源码可以从 [Ubuntu 存档](https://archive.ubuntu.com/) 拿
+内置第三方组件的许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，其中包含一份未修改的 Ubuntu 24.04 基础系统（GPL/LGPL 等），源码可从 [Ubuntu 存档](https://archive.ubuntu.com/) 获得
 
-这个项目不打包 Mozilla 的 CA 证书库 · 运行时读设备自己的系统证书（`/system/etc/security/cacerts`、`/apex/com.android.conscrypt/cacerts` 这些目录），合并去重后交给 node
+本项目不打包 Mozilla CA 证书库，运行时读设备自带的系统证书，合并去重后交给 node
 
 ## 致谢
 
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)：本体
-- [Termux](https://termux.dev/)：bionic 版的 node 和工具链都来自这里
-- 里面打包的各个 npm 包作者，清单见 `THIRD-PARTY-NOTICES.md`
+- [Termux](https://termux.dev/)：bionic 版 node、python、git 等工具链
+- 内置 npm 包的各位作者，清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
