@@ -1,4 +1,8 @@
-# FNDSH
+<p align="center">
+  <img src="docs/logo.png" width="140" alt="FNDSH">
+</p>
+
+<h1 align="center">FNDSH</h1>
 
 在 Android 手机上本地跑 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的外壳
 
