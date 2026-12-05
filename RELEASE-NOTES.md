@@ -1,41 +1,38 @@
-# FNDSH 1.2.8
+# FNDSH 1.2.9
 
-装好后在手机本地跑 dsh，命令工具也一起带上了
+包小了一圈，功能没动
 
-## 这一版加了什么
+## 这一版改了什么
 
-| 命令 | 版本 | 验证过 |
-|---|---|---|
-| `bash` `sh` | bionic bash + toybox | `bash -c` 可嵌套 |
-| `node` | 24.22.2 | `node -e "console.log(2+2)"` → 4 |
-| `npm` `npx` `pnpm` | npm 11.17 / pnpm 10.34 | `npm install` 和 `npm run` 都能跑 |
-| `python3` | 3.14.10 | sqlite3 3.54.1、OpenSSL 3.6.5、json 正常 |
-| `git` | 2.56.1 | 本地命令原生；`clone` / `pull` / `push` 走 JS |
-| `jq` | 1.8.2 | `{"a":1} \| jq -c '.a'` → 1 |
-| `make` | 4.4.1 | `make --version` 正常 |
-| `file` | 5.48 | 认得出 ASCII text |
+| 项 | 变化 |
+|---|---|
+| APK 体积 | 449 MB → 309 MB |
+| 删掉 `dsh-runtime.bin.bak-021` | 早先的备份文件，134 MB，代码里没有任何地方引用 |
+| 删掉 `glibc-python.bin` | 6.5 MB，python 换成 bionic 版之后用不上了 |
 
-`git` 首次提交不用配身份，默认写成 `dsh-agent <dsh@localhost>`
+装完仍然占 1.91 GB，大头是解出来的 `node_modules`（872 MB）
 
-临时目录是 `$HOME/.fndsh/tmp`（根目录只读，系统里没有 `/tmp`）
+## 命令（全新安装后逐个验证过）
 
-## 界面
+| 命令 | 版本 |
+|---|---|
+| `node` | 24.22.2 |
+| `python3` | 3.14.10（sqlite3 3.54.1、OpenSSL 3.6.5） |
+| `git` | 2.56.1（本地原生，clone/pull/push 走 JS） |
+| `jq` | 1.8.2 |
+| `make` | 4.4.1 |
+| `file` | 5.48（`t.txt: ASCII text`） |
 
-- 文件页签内容区、开始面板容器都改成实心深色，背景不再透出壁纸
-- 状态行、关于、备份目录、通知、UA 统一成 FNDSH
-- 启动失败的提示从「日志已展开」改成「请查看日志」
-- 会话列表改读 dsh 的 `session/list` 接口
-- 局域网可开可关，关掉会重启回 127.0.0.1
+`git` 首次提交默认身份 `dsh-agent <dsh@localhost>`，临时目录 `$HOME/.fndsh/tmp`
 
 ## 跑不了的
 
-- Ubuntu 自带的命令（glibc 程序）：App 沙箱直接杀，退出码 159 · 能用的命令见 README 里的表
-- 目标目录要在可写区，`/tmp` 不存在
-- 局域网模式下手机得留在后台，厂商省电策略会杀
+- Ubuntu 自带的 glibc 程序：沙箱直接杀，退出码 159
+- 目标目录要在可写区，系统里没有 `/tmp`
 
 ## 安装
 
 - Android 10 以上，arm64
 - 第一次启动解包两三分钟，别切走
-- 包名 `com.fndsh.app`，和早期 `com.dsh.app` 的数据不互通
+- 预留 2 GB 空间
 - 校验值见 `.sha256`
