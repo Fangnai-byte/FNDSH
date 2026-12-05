@@ -1,0 +1,20 @@
+# 构建产物
+*.apk
+*.apk.sha256
+
+# 运行时打包资产（体积太大，不进仓库）
+*.bin
+*.tgz
+
+# 本地配置
+local.properties
+.gradle/
+build/
+
+# 运行时打包资产（体积过大，从 Releases 取）
+app/src/main/assets/*.bin
+app/src/main/assets/*.tgz
+
+# 本地签名
+*.jks
+*.keystore

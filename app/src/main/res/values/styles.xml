@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 菜单/对话框：暖色（暖棕底 + 粉色强调） -->
+    <style name="DshDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#F2A6BE</item>
+        <item name="android:textColorPrimary">#EDE6E0</item>
+        <item name="android:textColorSecondary">#B5A79D</item>
+        <item name="android:windowBackground">@drawable/dsh_dialog_bg</item>
+        <item name="android:backgroundDimAmount">0.55</item>
+    </style>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#140F0C</item>
+        <item name="android:colorAccent">#F2A6BE</item>
+        <item name="android:statusBarColor">#140F0C</item>
+        <item name="android:navigationBarColor">#140F0C</item>
+    </style>
+</resources>

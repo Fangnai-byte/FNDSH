@@ -1,0 +1,540 @@
+package com.dsh.app;
+
+import android.content.Context;
+import android.util.Log;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.zip.GZIPInputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * 首次启动把随包的 rootfs 与 dsh 运行时解到应用私有目录。
+ * 只做「解压 + 标记」，不做 fork 那套几十步的安装流水线。
+ */
+public final class Bootstrap {
+    private static final String TAG = "DSHApp";
+
+    /** 随包安装的界面插件（顺序即 bundles 里的顺序）。 */
+    private static final String[] PLUGINS = {
+            "dsh-web-mobile",        // 手机端适配：底部导航、抽屉
+            "dsh-balance-panel",     // 余额胶囊 + 悬浮余额面板（host 自己查各 provider）
+            "dsh-deepspace-theme",   // 深空玻璃拟态主题（社区）
+            "dsh-status-overlay",    // 生成中的内容推到 127.0.0.1:3090 → App 系统悬浮条
+            "dshapp-palette",        // 配色：通过主题服务 overrideTokens 叠一层（必须排在主题之后）
+    };
+
+    public interface Status { void onStage(String text); }
+
+    private Bootstrap() { }
+
+    public static File rootfs(Context ctx) {
+        return new File(ctx.getFilesDir(), "linux/ubuntu");
+    }
+
+    private static File marker(Context ctx, String name) {
+        return new File(ctx.getFilesDir(), "linux/" + name);
+    }
+
+    public static boolean isReady(Context ctx) {
+        return marker(ctx, ".rootfs-ok").isFile() && marker(ctx, ".runtime-ok-v3").isFile();
+    }
+
+    public static void ensure(Context ctx, Status status) throws IOException {
+        File root = rootfs(ctx);
+        File linux = root.getParentFile();
+        if (!linux.isDirectory() && !linux.mkdirs()) throw new IOException("无法创建 linux 目录");
+
+        if (!marker(ctx, ".rootfs-ok").isFile()) {
+            status.onStage("首次启动：解压 Ubuntu 基础环境（约 600 MB，需要一两分钟）");
+            long started = System.currentTimeMillis();
+            extract(ctx, "offline-rootfs.bin", root, status);
+            write(marker(ctx, ".rootfs-ok"), "v1");
+            Log.i(TAG, "rootfs 解压完成，用时 " + (System.currentTimeMillis() - started) + "ms");
+        }
+
+        // bare-musl：musl 版的 libgcc_s.so.1（Alpine libgcc）
+        if (new File(ctx.getFilesDir(), "bare-musl").exists()) {
+            File muslLib = new File(ctx.getFilesDir(), "linux/musl-lib");
+            File libgcc = new File(muslLib, "libgcc_s.so.1");
+            if (!muslLib.isDirectory() && !muslLib.mkdirs()) throw new IOException("无法创建 musl-lib");
+            if (!libgcc.isFile()) {
+                try (java.io.InputStream in = ctx.getAssets().open("musl-libgcc.so");
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(libgcc)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } catch (Exception e) {
+                    status.onStage("musl libgcc 解包失败：" + e.getMessage());
+                }
+            }
+        }
+        // bare 模式下，工作区必须是**真实路径**（没有 proot，/root 不存在）
+        if (new File(ctx.getFilesDir(), "bare-musl").exists()) {
+            File patch = new File(root, "root/.dsh/profiles/web/cordis.patch.yml");
+            String realRoot = new File(root, "root").getAbsolutePath();
+            String want = "- id: workspace-controller\n  config:\n    documentsDirectory: " + realRoot + "\n";
+            String cur = patch.isFile()
+                    ? new String(java.nio.file.Files.readAllBytes(patch.toPath()), StandardCharsets.UTF_8) : "";
+            boolean ok = cur.contains("documentsDirectory: " + realRoot);
+            if (!ok) {
+                String body = cur.replaceAll("(?m)^- id: workspace-controller\n(?:  .*\n)*", "");
+                body = body + (body.endsWith("\n") || body.isEmpty() ? "" : "\n") + want;
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(patch)) {
+                    out.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+                status.onStage("工作区已指向真实路径");
+            }
+            new File(root, "root/projects").mkdirs();
+            // 工作区存的是**路径字符串**，bare 模式下必须都是真实路径，否则客户端会请求 /root/...
+            File wsJson = new File(root, "root/.dsh/storages/workspace.json");
+            if (wsJson.isFile()) {
+                String ws = new String(java.nio.file.Files.readAllBytes(wsJson.toPath()), StandardCharsets.UTF_8);
+                if (ws.contains("\"/root/")) {
+                    ws = ws.replace("\"/root/", "\"" + realRoot + "/");
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(wsJson)) {
+                        out.write(ws.getBytes(StandardCharsets.UTF_8));
+                    }
+                    status.onStage("工作区记录已改写为真实路径");
+                }
+            }
+            new File(root, "root/dsh").mkdirs();
+            new File(root, "root/deepseek-harness/default-workspace").mkdirs();
+        }
+        // bare 模式：bionic node 没有系统 CA 库，用我们打包的 Mozilla 证书
+        if (new File(ctx.getFilesDir(), "bare-musl").exists()) {
+            File ca = new File(ctx.getFilesDir(), "ca-bundle.pem");
+            // 默认不再内置 CA（系统库够用，也避免 MPL 2.0 的分发义务）；存在才解
+            if (!ca.isFile() && assetExists(ctx, "ca-bundle.pem")) {
+                try (java.io.InputStream in = ctx.getAssets().open("ca-bundle.pem");
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(ca)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } catch (Exception e) {
+                    status.onStage("CA 证书解包失败：" + e.getMessage());
+                }
+            }
+        }
+        // bare-musl：android 版 native addon（我们用 NDK 为 aarch64-linux-android 编的）
+        // 现在的 bare 模式是默认路径（不再需要 bare-musl 标记）：
+        // 只要 nativeLibraryDir 里有 libnode.so 且没被 bare-off 关掉，就必须装 android addon
+        boolean bareInUse = new File(ctx.getApplicationInfo().nativeLibraryDir, "libnode.so").isFile()
+                && !new File(ctx.getFilesDir(), "bare-off").exists();
+        if (bareInUse && !new File(ctx.getFilesDir(), ".android-addons-ok").isFile()) {
+            File nodeModules = new File(root,
+                    "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules");
+            try (java.io.InputStream raw = ctx.getAssets().open("android-addons.tgz");
+                 java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(raw, 1 << 16)) {
+                java.io.File tmpDir = new File(ctx.getFilesDir(), "linux/android-addons-tmp");
+                if (!tmpDir.isDirectory() && !tmpDir.mkdirs()) throw new IOException("无法创建临时目录");
+                int files = TarGz.extract(gz, tmpDir, (path, count) -> { });
+                Log.i(TAG, "android-addons 解出 " + files + " 个文件");
+                // nodes/* -> node_modules/*；patch/flock.js -> @deepseek-ai/node-addon-system/lib/flock.js
+                copyTree(new File(tmpDir, "nodes"), nodeModules);
+                java.io.File patched = new java.io.File(tmpDir, "patch/flock.js");
+                if (patched.isFile()) {
+                    copyFile(patched, new File(nodeModules, "@deepseek-ai/node-addon-system/lib/flock.js"));
+                }
+                deleteTree(tmpDir);
+                new java.io.FileOutputStream(new File(ctx.getFilesDir(), ".android-addons-ok")).close();
+                status.onStage("android native addon 已就位");
+            } catch (Exception e) {
+                status.onStage("android addon 解包失败：" + e.getMessage());
+            }
+        }
+        // bare 模式：汇总**设备自己**的系统 CA（不随包分发，零版权问题）。
+        // 覆盖不同 Android 版本的存放位置：Android 14+ 在 conscrypt APEX，OEM 可能在 product/vendor。
+        if (new File(ctx.getApplicationInfo().nativeLibraryDir, "libnode.so").isFile()) {
+            File ca = new File(ctx.getFilesDir(), "ca-bundle.pem");
+            if (!ca.isFile()) {
+                String[] dirs = {
+                        "/system/etc/security/cacerts",
+                        "/apex/com.android.conscrypt/cacerts",
+                        "/product/etc/security/cacerts",
+                        "/vendor/etc/security/cacerts",
+                        "/system/etc/cacerts",
+                };
+                int n = 0;
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(ca)) {
+                    for (String d : dirs) {
+                        File[] files = new File(d).listFiles();
+                        if (files == null) continue;
+                        for (File f : files) {
+                            try {
+                                byte[] pem = java.nio.file.Files.readAllBytes(f.toPath());
+                                if (pem.length < 64) continue;
+                                String fp = Integer.toHexString(java.util.Arrays.hashCode(pem));
+                                if (!seen.add(fp)) continue;           // 同一张证书去重
+                                out.write(pem);
+                                if (pem[pem.length - 1] != '\n') out.write('\n');
+                                n++;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    status.onStage("系统 CA 汇总失败：" + e.getMessage());
+                }
+                if (n == 0) {
+                    ca.delete();
+                    status.onStage("没找到系统 CA，交给 node 内置根证书");
+                } else {
+                    status.onStage("已汇总系统 CA " + n + " 张（设备本地，去重后）");
+                }
+            }
+        }
+        // bare-musl 模式需要 bionic node 的依赖库（libcrypto/libssl/libicu…）
+        File nodeLibs = new File(ctx.getFilesDir(), "linux/node-bionic/lib");
+        if (new File(ctx.getFilesDir(), "bare-musl").exists() && !new File(nodeLibs, "libcrypto.so.3").isFile()) {
+            if (!nodeLibs.isDirectory() && !nodeLibs.mkdirs()) throw new IOException("无法创建 node-bionic/lib");
+            try (java.io.InputStream raw = ctx.getAssets().open("node-bionic-libs.tgz");
+                 java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(raw, 1 << 16)) {
+                int files = TarGz.extract(gz, nodeLibs, (path, count) -> { });
+                Log.i(TAG, "node-bionic-libs 解出 " + files + " 个文件");
+            } catch (Exception e) {
+                status.onStage("node 依赖解包失败：" + e.getMessage());
+            }
+            status.onStage("bionic node 依赖已就绪");
+        }
+        if (!marker(ctx, ".runtime-ok-v3").isFile()) {
+            status.onStage("解压 dsh 运行时与依赖");
+            extract(ctx, "dsh-runtime.bin", root, status);
+            extractOptional(ctx, "pnpm-runtime.bin", root, status);
+            extractOptional(ctx, "python-support.bin", root, status);
+            extractOptional(ctx, "glibc-python.bin", root, status);
+            extractOptional(ctx, "ubuntu-tools.bin", root, status);
+            write(marker(ctx, ".runtime-ok-v3"), "v1");
+        }
+
+        ensurePnpmShim(root);
+        File l2s = new File(root, ".l2s");
+        if (!l2s.isDirectory() && !l2s.mkdirs()) throw new IOException("无法创建 .l2s");
+        ensureDnsShim(ctx, root);
+        ensureRgPatch(ctx, root);
+        ensureOverlayTokenPatch(ctx, root);
+        File dshHome = new File(root, "root/.dsh");
+        if (!dshHome.isDirectory() && !dshHome.mkdirs()) throw new IOException("无法创建 .dsh");
+        File workspace = new File(root, "root/workspace");
+        if (!workspace.isDirectory() && !workspace.mkdirs()) throw new IOException("无法创建 workspace");
+        seedProfilePatch(root);
+        installPlugins(ctx, root, status);
+        ensureFlockPatch(ctx, root);   // 插件装完可能把补丁覆盖回去
+    }
+
+    /**
+     * pnpm-runtime.bin 只提供 usr/local/lib/deepseekharness-pnpm/bin/pnpm.cjs，
+     * 容器里没有 /usr/local/bin/pnpm，agent 跑 pnpm 会报 command not found。
+     * 这里补一个两行的 shim 指向 node + pnpm.cjs。
+     */
+    /**
+     * bare 模式下 node 用 --require 加载 dns 垫片；这个文件必须由 App 自己写出来，
+     * 否则全新安装会 "Cannot find module .../dns-shim.js" 直接退出。
+     */
+    /**
+     * @deepseek-ai/node-addon-system 的 flock 只认 linux/darwin，android 会直接抛
+     * "flock is not supported on android-arm64"。这里用补丁版替换掉。
+     *
+     * 必须**每次启动**都检查：installPlugins / pnpm 重装依赖时会把原版盖回来。
+     */
+    static void ensureFlockPatch(Context ctx, File root) {
+        File dst = new File(root,
+                "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules"
+                        + "/@deepseek-ai/node-addon-system/lib/flock.js");
+        if (!dst.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(dst.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (cur.contains("platform !== 'android'")) return;   // 已经是补丁版
+            try (java.io.InputStream in = ctx.getAssets().open("flock-patched.js");
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            Log.i(TAG, "flock.js 已换成 android 补丁版");
+        } catch (Exception e) {
+            Log.w(TAG, "flock 补丁写入失败: " + e);
+        }
+    }
+
+    /**
+     * dsh 用 @vscode/ripgrep 的 rgPath 启动 rg，而那个二进制是 glibc 的，App 域跑不了。
+     * 让它优先用环境变量 DSHAPP_RG（由 Dsh.applyEnv 指向 nativeLibraryDir/librg.so）。
+     * 注意：**不能**用符号链接代替——App 域 exec 的是链接所在路径（app_data_file），照样 EACCES。
+     */
+    /**
+     * dsh-status-overlay 读的是容器路径 /root/.dsh/.bridge_token。
+     * bare 模式没有 chroot，宿主上根本不存在 /root → 它读不到 token 就静默返回，
+     * 悬浮条一次都不会出现。这里让它支持 DSHAPP_BRIDGE_TOKEN 环境变量。
+     */
+    /** 把 assets/dns-shim.js 铺到 <root>/root/dns-shim.js（老版本没有 fs.link 兜底时重写）。 */
+    static void ensureDnsShim(Context ctx, File root) {
+        File dst = new File(root, "root/dns-shim.js");
+        try {
+            if (dst.isFile() && dst.length() > 100) {
+                String cur = new String(java.nio.file.Files.readAllBytes(dst.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                if (cur.contains("fs.link")) return;   // 已经是新版
+            }
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            try (java.io.InputStream in = ctx.getAssets().open("dns-shim.js");
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[1 << 15];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "dns-shim 写入失败: " + e);
+        }
+    }
+
+    /** 给容器内的 pnpm / pnpx 建包装脚本（dsh 装插件时会用到）。 */
+    private static void ensurePnpmShim(File root) throws IOException {
+        File cjs = new File(root, "usr/local/lib/deepseekharness-pnpm/bin/pnpm.cjs");
+        if (!cjs.isFile()) return;
+        String nl = String.valueOf((char) 10);
+        String body = String.join(nl,
+                "#!/bin/sh",
+                "exec /usr/local/bin/node /usr/local/lib/deepseekharness-pnpm/bin/pnpm.cjs \"$@\"",
+                "");
+        for (String name : new String[]{"pnpm", "pnpx"}) {
+            File f = new File(root, "usr/local/bin/" + name);
+            File parent = f.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            write(f, body);
+            f.setExecutable(true, false);
+        }
+    }
+
+    static void ensureOverlayTokenPatch(Context ctx, File root) {
+        File f = new File(root,
+                "root/.dsh/profiles/web/node_modules/dsh-status-overlay/lib/index.js");
+        if (!f.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (cur.contains("DSHAPP_BRIDGE_TOKEN")) return;
+            String patched = cur.replace(
+                    "const TOKEN_PATH = '/root/.dsh/.bridge_token'",
+                    "const TOKEN_PATH = process.env.DSHAPP_BRIDGE_TOKEN || '/root/.dsh/.bridge_token'");
+            if (patched.equals(cur)) return;
+            java.nio.file.Files.write(f.toPath(), patched.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i(TAG, "status-overlay token 路径已支持环境变量");
+        } catch (Exception e) {
+            Log.w(TAG, "status-overlay 补丁失败: " + e);
+        }
+    }
+
+    /**
+     * @vscode/ripgrep 的 index.js 在 Android 上会先 `require.resolve("@vscode/ripgrep-linux-arm64/bin/rg")`，
+     * 这个模块级的解析一旦抛错，**整个 import 就失败**，后面任何 env 覆盖都轮不到执行。
+     * 所以直接把它换成一个只读环境变量的版本（这个包只存在于 App 内部，不存在兼容问题）。
+     */
+    static void ensureRgPatch(Context ctx, File root) {
+        File f = new File(root,
+                "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules"
+                        + "/@vscode/ripgrep/lib/index.js");
+        if (!f.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (cur.startsWith("// DSHApp")) return;   // 已经是替换版
+            String nl = String.valueOf((char) 10);
+            String body = String.join(nl,
+                    "// DSHApp: Android 上平台包解析必然失败，直接用 App 提供的 bionic ripgrep",
+                    "export const rgPath = process.env.DSHAPP_RG;",
+                    "if (!rgPath) throw new Error('[dshapp] DSHAPP_RG is not set');",
+                    "");
+            java.nio.file.Files.write(f.toPath(), body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i(TAG, "@vscode/ripgrep 已替换为 DSHAPP_RG 版本");
+        } catch (Exception e) {
+            Log.w(TAG, "rg 模块替换失败: " + e);
+        }
+    }
+
+    /**
+     * 把随包的界面插件解到 profile 的 node_modules，并写进 package.json 的
+     * dependencies（link:）与 dsh.profile.bundles —— dsh 就是靠这两处发现插件的。
+     * 只做一次（marker），用户之后在插件页增删不会再被覆盖。
+     */
+    static void installPlugins(Context ctx, File root, Status status) throws IOException {
+        File profile = new File(root, "root/.dsh/profiles/web");
+        File modules = new File(profile, "node_modules");
+        if (!modules.isDirectory() && !modules.mkdirs()) throw new IOException("无法创建 profile node_modules");
+        File marker = new File(profile, ".dshapp-plugins-v16");
+        if (marker.isFile()) return;
+
+        status.onStage("安装界面插件：移动端适配 / 余额面板 / 深空主题");
+        try (InputStream raw = ctx.getAssets().open("plugins.bin");
+             GZIPInputStream gz = new GZIPInputStream(raw, 1 << 16)) {
+            int n = TarGz.extract(gz, modules, null);
+            Log.i(TAG, "插件解出 " + n + " 个文件");
+        }
+        write(new File(profile, "package.json"), profileManifest());
+        write(marker, "v1");
+        status.onStage("界面插件已就位");
+    }
+
+    /** 带插件的 profile 清单：bundles 决定加载顺序，dependencies 用 link: 指向本地目录。 */
+    private static String profileManifest() {
+        StringBuilder deps = new StringBuilder();
+        StringBuilder bundles = new StringBuilder();
+        for (int i = 0; i < PLUGINS.length; i++) {
+            String name = PLUGINS[i];
+            if (i > 0) deps.append(",");
+            deps.append("\n    \"").append(name)
+                .append("\": \"link:/root/.dsh/profiles/web/node_modules/").append(name).append("\"");
+        }
+        for (String name : PLUGINS) {
+            bundles.append(",\n        \"").append(name).append("\"");
+        }
+        return "{\n"
+                + "  \"name\": \"dsh-profile-web\",\n"
+                + "  \"private\": true,\n"
+                + "  \"dependencies\": {" + deps + "\n  },\n"
+                + "  \"dsh\": {\n"
+                + "    \"profile\": {\n"
+                + "      \"bundles\": [\n"
+                + "        \"@deepseek-ai/dsh-base\",\n"
+                + "        \"@deepseek-ai/dsh-web-app\"" + bundles + "\n"
+                + "      ],\n"
+                + "      \"patchReload\": \"startup\"\n"
+                + "    }\n"
+                + "  }\n"
+                + "}\n";
+    }
+
+    /**
+     * 预置 web profile：
+     * 1) patchReload 钉成 startup —— dsh 模板默认 live，live 要 cordis-plugin-hmr，
+     *    而它强制需要 node --expose-internals，本启动器不带该标志，会直接崩；
+     * 2) workspace-controller 给一个容器内的「文档」目录，否则默认工作区建不出来；
+     * 3) permission.defaultPreset = danger-full-access —— 内核 4.19 且没有 bubblewrap，
+     *    workspace-write 沙箱后端永远不可用，不钉这个每个新会话都拒绝执行命令。
+     * 已存在的内容按段落补缺，覆盖安装也能补齐。
+     */
+    private static void seedProfilePatch(File root) throws IOException {
+        File profile = new File(root, "root/.dsh/profiles/web");
+        if (!profile.isDirectory() && !profile.mkdirs()) return;
+
+        File manifest = new File(profile, "package.json");
+        if (!manifest.isFile()) {
+            write(manifest, """
+                    {
+                      "name": "dsh-profile-web",
+                      "private": true,
+                      "dependencies": {
+                        "dsh-web-mobile": "link:/root/.dsh/profiles/web/node_modules/dsh-web-mobile",
+                        "dsh-balance-panel": "link:/root/.dsh/profiles/web/node_modules/dsh-balance-panel",
+                        "dsh-deepspace-theme": "link:/root/.dsh/profiles/web/node_modules/dsh-deepspace-theme",
+                        "dsh-status-overlay": "link:/root/.dsh/profiles/web/node_modules/dsh-status-overlay",
+                        "dshapp-palette": "link:/root/.dsh/profiles/web/node_modules/dshapp-palette"
+                      },
+                      "dsh": {
+                        "profile": {
+                          "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app",
+                                      "dsh-web-mobile", "dsh-balance-panel", "dsh-deepspace-theme",
+                                      "dsh-status-overlay", "dshapp-palette"],
+                          "patchReload": "startup"
+                        }
+                      }
+                    }
+                    """);
+        }
+
+        // patch 文件按"确定性重建"来写：先放两条本机必要的配置，再把每个插件的
+        // 自带 cordis.patch.yml 原样拼进去。自己编 id 会挂错（balance-panel 就这样挂失败过）。
+        StringBuilder text = new StringBuilder();
+        text.append("# 容器内没有 xdg-user-dir，默认工作区需要显式给一个「文档」目录").append((char) 10);
+        text.append("- id: workspace-controller").append((char) 10);
+        text.append("  config:").append((char) 10);
+        text.append("    documentsDirectory: /root").append((char) 10);
+        text.append("# 内核 4.19 且没有 bubblewrap，workspace-write 后端永远不可用").append((char) 10);
+        text.append("- id: permission").append((char) 10);
+        text.append("  config:").append((char) 10);
+        text.append("    defaultPreset: danger-full-access").append((char) 10);
+
+        String[] plugins = {"dsh-web-mobile", "dsh-balance-panel", "dsh-deepspace-theme",
+                "dsh-status-overlay", "dshapp-palette"};
+        for (String pkg : plugins) {
+            File own = new File(profile, "node_modules/" + pkg + "/cordis.patch.yml");
+            if (!own.isFile()) continue;
+            String body;
+            try {
+                body = new String(java.nio.file.Files.readAllBytes(own.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                continue;
+            }
+            // 只取 yaml 部分（文件开头可能有大段注释）
+            int idx = body.indexOf("- insert:");
+            if (idx < 0) idx = body.indexOf("- id:");
+            if (idx < 0) continue;
+            text.append("# ---- ").append(pkg).append(" ----").append((char) 10);
+            text.append(body.substring(idx).trim()).append((char) 10);
+        }
+        write(new File(profile, "cordis.patch.yml"), text.toString());
+    }
+
+    private static void extract(Context ctx, String asset, File root, Status status) throws IOException {
+        status.onStage("解压 " + asset);
+        try (InputStream raw = ctx.getAssets().open(asset);
+             GZIPInputStream gz = new GZIPInputStream(raw, 1 << 16)) {
+            int files = TarGz.extract(gz, root, (path, count) -> {
+                if (count > 0 && count % 2000 == 0) status.onStage("解压 " + asset + "：" + count + " 个文件");
+            });
+            Log.i(TAG, asset + " 解出 " + files + " 个文件");
+        }
+    }
+
+    private static void extractOptional(Context ctx, String asset, File root, Status status) {
+        try {
+            if (assetExists(ctx, asset)) extract(ctx, asset, root, status);
+        } catch (IOException e) {
+            Log.w(TAG, "可选资产解压失败（忽略）: " + asset + " " + e.getMessage());
+        }
+    }
+
+    private static boolean assetExists(Context ctx, String name) {
+        try (InputStream in = ctx.getAssets().open(name)) {
+            return in != null;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static void write(File file, String text) throws IOException {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(text.getBytes("UTF-8"));
+        }
+    }
+
+    private static void copyFile(File src, File dst) throws IOException {
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("无法创建 " + parent);
+        try (java.io.InputStream in = new java.io.FileInputStream(src);
+             java.io.OutputStream out = new java.io.FileOutputStream(dst)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    private static void copyTree(File src, File dst) throws IOException {
+        if (src.isFile()) { copyFile(src, dst); return; }
+        File[] kids = src.listFiles();
+        if (kids == null) return;
+        if (!dst.isDirectory() && !dst.mkdirs()) throw new IOException("无法创建 " + dst);
+        for (File k : kids) copyTree(k, new File(dst, k.getName()));
+    }
+
+    private static void deleteTree(File f) {
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        f.delete();
+    }
+}

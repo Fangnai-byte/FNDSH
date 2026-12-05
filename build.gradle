@@ -1,0 +1,64 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.dsh.app'
+    compileSdk { version = release(37) }
+
+    defaultConfig {
+        applicationId "com.fndsh.app"
+        minSdk 30
+        targetSdk 37
+        versionCode 1
+        versionName "1.0.0"
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    signingConfigs {
+        // 本机 ~/.android 不可写，debug keystore 生成不了，直接用我们自己那把
+        localbuild {
+            storeFile file('E:/DeepSeek_Harness/work/dsha/DeepSeekHarness-main/release/DeepSeekHarness-local.keystore')
+            storePassword 'dshabuild'
+            keyAlias 'DeepSeek Harness'
+            keyPassword 'dshabuild'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // libnode.so 其实是可执行的 node 二进制，不能被 strip 成库
+            keepDebugSymbols += "**/libnode.so"
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            signingConfig signingConfigs.localbuild
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.localbuild
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += ['**/x86/**', '**/x86_64/**', '**/armeabi/**', '**/armeabi-v7a/**']
+        }
+    }
+
+    androidResources {
+        // 运行时资产都是已压缩归档：别让 aapt 再压一遍
+        noCompress += ['bin', 'gz', 'xz', 'whl']
+    }
+
+    buildFeatures { buildConfig = true }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

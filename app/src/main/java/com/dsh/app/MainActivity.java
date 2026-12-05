@@ -1,0 +1,1800 @@
+package com.dsh.app;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.webkit.ConsoleMessage;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * 最小启动器：解包 → 起 proot/dsh → 抓鉴权链接 → 内置 WebView 进 dsh。
+ * 顶部永远留一条状态栏，点一下展开/收起完整日志（含 WebView 控制台错误）。
+ */
+public class MainActivity extends Activity {
+    private static final String TAG = "FNDSH";
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Dsh dsh = new Dsh();
+    private final StringBuilder log = new StringBuilder();
+    private WebView web;
+    private TextView bar;
+    private TextView logView;
+    private ScrollView logBox;
+    private View splashView;
+    private TextView splashStage;
+    private ProgressBar splashBar;
+    private View splashSpark;
+    private android.animation.ValueAnimator splashAnim;
+    private volatile boolean splashDismissed;
+    private TextView menuBtn;
+    private FrameLayout overlayHost;
+    private FrameLayout rootView;
+    private View logPanel;
+    private View noticesPanel;
+    private View homePanel;
+    private LinearLayout homeList;
+    private File logFile;
+    private File appLogFile;
+    private boolean expanded = true;
+    private boolean authSeen;
+    private boolean patchedReload;
+    private boolean appForeground;
+    private volatile String lanUrl;
+    /** dsh 打印的带 token 鉴权地址，用来给电脑/平板复制。 */
+    private volatile String authUrl = "";
+    private String bindHost = "127.0.0.1";
+
+    /** dsh 当前的地址。绑定局域网后 127.0.0.1 不再可用，所有 URL 都要跟着走。 */
+    private String baseUrl() {
+        return "http://" + bindHost + ":3080";
+    }
+
+    private boolean isAppUrl(String url) {
+        if (url == null) return false;
+        return url.startsWith(baseUrl() + "/")
+                || url.startsWith("http://127.0.0.1:3080/")
+                || url.startsWith("http://localhost:3080/");
+    }
+    private volatile boolean resumeCheckPending;
+    private volatile long bootStartedAt;
+    private volatile boolean watchdogStarted;
+    /** 悬浮条当前归属的会话：多个会话同时生成时只让一个占用，避免来回抢。 */
+    private volatile String overlayOwner = "";
+    private volatile long overlayOwnerAt;
+    private static final long OVERLAY_OWNER_TTL = 6_000L;
+    private volatile long lastWatchdogRestart;
+    private volatile long restartWindowStart;
+    private volatile int restartInWindow;
+    private final Object restartGate = new Object();
+    private static volatile boolean restarting;
+    /** 同一进程内只允许真正启动一次；再次启动只能经 requestRestart。 */
+    private static volatile boolean bootedOnce;   // 进程级：Activity 重建也不会重置
+    private static volatile int bootCount;
+    private static long nextRestartAt;
+    private static int restartFailCount;
+    private int restartAttempts;
+    public static final String EXTRA_RESTART = "restart";
+    private OverlayWindow overlayWindow;
+    private BridgeServer bridge;
+    private String bridgeToken;
+    private static final int REQUEST_FILE = 0x5347;
+    private static final int REQUEST_RESTORE = 0x5348;
+    private android.webkit.ValueCallback<android.net.Uri[]> fileCallback;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        logFile = new File(getFilesDir(), "dsh-web.log");     // dsh 的 stdout（只读）
+        appLogFile = new File(getFilesDir(), "app.log");      // App 自己的诊断日志（只写）
+
+        android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+        bindHost = getPreferences(MODE_PRIVATE).getString("bindHost", "127.0.0.1");
+
+        FrameLayout root = new FrameLayout(this);
+        rootView = root;
+
+        web = new WebView(this);
+        web.setBackgroundColor(Color.parseColor("#140F0C"));   // 跟启动页同一个暖色，淡出时不跳色
+        root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+
+        bar = new TextView(this);
+        bar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        bar.setTextColor(Color.WHITE);
+        bar.setPadding(24, 20, 24, 20);
+        bar.setBackgroundColor(Color.parseColor("#114d45"));
+        bar.setText("启动中…");
+        bar.setOnClickListener(v -> setExpanded(!expanded));
+        bar.setOnLongClickListener(v -> {
+            showMenu();
+            return true;
+        });
+
+        logView = new TextView(this);
+        logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        logView.setTextColor(Color.parseColor("#d7efe9"));
+        logView.setPadding(24, 16, 24, 32);
+
+        logBox = new ScrollView(this);
+        logBox.addView(logView);
+        logBox.setBackgroundColor(Color.parseColor("#0b3b35"));
+
+        overlay.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        overlay.addView(logBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        overlay.setVisibility(View.GONE);
+        root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 覆盖层：日志 / 开源许可等子页面（不破坏主 WebView，返回即可回来）
+        overlayHost = new FrameLayout(this);
+        overlayHost.setBackgroundColor(Color.parseColor("#CC0D0908"));
+        overlayHost.setVisibility(View.GONE);
+        overlayHost.setOnClickListener(v -> closeOverlay());
+        root.addView(overlayHost, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // 右侧悬浮菜单按钮（状态条隐藏后，菜单必须有可见入口）
+        menuBtn = new TextView(this);
+        try {
+            android.graphics.drawable.Drawable logo = getResources().getDrawable(R.drawable.splash_logo, null);
+            int s = dp(40);
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(s, s, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas cv = new android.graphics.Canvas(bmp);
+            android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            pt.setFilterBitmap(true);
+            logo.setBounds(0, 0, s, s);
+            android.graphics.Path clip = new android.graphics.Path();
+            clip.addCircle(s / 2f, s / 2f, s / 2f, android.graphics.Path.Direction.CW);
+            cv.clipPath(clip);
+            logo.draw(cv);
+            menuBtn.setBackground(new android.graphics.drawable.BitmapDrawable(getResources(), bmp));
+        } catch (Exception e) {
+            menuBtn.setText("⋯");
+            menuBtn.setTextColor(Color.parseColor("#EDEDF2"));
+            menuBtn.setGravity(android.view.Gravity.CENTER);
+        }
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        bg.setColor(Color.parseColor("#CC1C1C22"));
+        bg.setStroke(1, Color.parseColor("#33FFFFFF"));
+        menuBtn.setAlpha(0.72f);
+        menuBtn.setOnClickListener(v -> showMenu());
+        menuBtn.setOnLongClickListener(v -> { onBackPressed(); return true; });
+
+        final int btnSize = dp(40);
+        FrameLayout.LayoutParams lpMenu = new FrameLayout.LayoutParams(btnSize, btnSize);
+        lpMenu.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+        // 位置记忆：默认贴右边缘、竖向居中
+        int savedX = getPreferences(MODE_PRIVATE).getInt("btnX", -1);
+        int savedY = getPreferences(MODE_PRIVATE).getInt("btnY", -1);
+        lpMenu.leftMargin = savedX >= 0 ? savedX : -1;
+        lpMenu.topMargin = savedY;
+        menuBtn.setVisibility(View.GONE);
+        root.addView(menuBtn, lpMenu);
+
+        // 图标可拖动：拖动只移动位置，轻点仍然开菜单
+        menuBtn.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY;
+            int startLeft, startTop;
+            boolean moved;
+
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        downX = e.getRawX();
+                        downY = e.getRawY();
+                        startLeft = lp.leftMargin;
+                        startTop = lp.topMargin;
+                        moved = false;
+                        v.setAlpha(1f);
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE: {
+                        float dx = (e.getRawX() - downX) * 0.9f;   // 轻微阻尼，跟手但不窜
+                        float dy = (e.getRawY() - downY) * 0.9f;
+                        if (!moved && Math.abs(dx) + Math.abs(dy) > dp(8)) moved = true;
+                        if (!moved) return true;
+                        int w = root.getWidth(), h = root.getHeight();
+                        int nx = Math.max(0, Math.min((int) (startLeft + dx), Math.max(0, w - btnSize)));
+                        int ny = Math.max(0, Math.min((int) (startTop + dy), Math.max(0, h - btnSize)));
+                        lp.leftMargin = nx;
+                        lp.topMargin = ny;
+                        v.setLayoutParams(lp);
+                        return true;
+                    }
+                    case android.view.MotionEvent.ACTION_UP:
+                        v.setAlpha(0.72f);
+                        if (moved) {
+                            // 贴边：用动画慢慢滑过去，不是瞬间跳
+                            FrameLayout.LayoutParams p2 = (FrameLayout.LayoutParams) v.getLayoutParams();
+                            final int w2 = root.getWidth();
+                            final int h2 = root.getHeight();
+                            final int fromX = p2.leftMargin;
+                            final int fromY = p2.topMargin;
+                            final int toX = (fromX + btnSize / 2 < w2 / 2)
+                                    ? dp(14) : Math.max(0, w2 - btnSize - dp(20));
+                            final int toY = Math.max(dp(14), Math.min(fromY, h2 - btnSize - dp(14)));
+                            android.animation.ValueAnimator anim =
+                                    android.animation.ValueAnimator.ofFloat(0f, 1f);
+                            anim.setDuration(320);
+                            anim.setInterpolator(new android.view.animation.DecelerateInterpolator());
+                            anim.addUpdateListener(a -> {
+                                float t = (float) a.getAnimatedValue();
+                                FrameLayout.LayoutParams pp =
+                                        (FrameLayout.LayoutParams) v.getLayoutParams();
+                                pp.leftMargin = fromX + Math.round((toX - fromX) * t);
+                                pp.topMargin = fromY + Math.round((toY - fromY) * t);
+                                v.setLayoutParams(pp);
+                            });
+                            anim.addListener(new android.animation.AnimatorListenerAdapter() {
+                                @Override
+                                public void onAnimationEnd(android.animation.Animator a) {
+                                    getPreferences(MODE_PRIVATE).edit()
+                                            .putInt("btnX", toX)
+                                            .putInt("btnY", toY)
+                                            .apply();
+                                }
+                            });
+                            anim.start();
+                        } else {
+                            v.performClick();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+
+        // 首次进入：贴右边缘、竖向居中
+        root.post(() -> {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) menuBtn.getLayoutParams();
+            if (lp.leftMargin < 0) {
+                lp.leftMargin = Math.max(0, root.getWidth() - btnSize - dp(20));
+                lp.topMargin = lp.topMargin > 0 ? lp.topMargin : (root.getHeight() - btnSize) / 2;
+                menuBtn.setLayoutParams(lp);
+            }
+        });
+
+        splashView = buildSplash();
+        root.addView(splashView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        overlayHost.bringToFront();   // 覆盖层永远在启动页之上
+
+        setContentView(root);
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // 主题静态资源带 max-age=3600，换了图不换名会一直吃缓存，这里每次启动清一遍
+        try {
+            web.clearCache(true);
+        } catch (Exception ignored) {
+        }
+        configureWeb();
+        setExpanded(false);   // 默认只留一条状态栏，需要时点开看日志
+
+        overlayWindow = new OverlayWindow(this);
+        startBridge();
+        requestOverlayPermissionOnce();
+        showLastCrash();
+        new Thread(this::boot, "dsh-boot").start();
+    }
+
+    /** 前台服务：退到桌面后别被系统回收。 */
+    private void startKeepAlive() {
+        // Android 13+ 要运行时授权，否则前台服务的通知被隐藏（用户以为没在跑）
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                try {
+                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 0x4453);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        try {
+            Intent intent = new Intent(this, KeepAliveService.class);
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
+            else startService(intent);
+            appendLog("[service] 守护服务已启动");
+        } catch (Exception e) {
+            // Android 12+ 在后台启动前台服务会被拒（ForegroundServiceStartNotAllowedException）
+            appendLog("[service] 守护服务起不来: " + e);
+            main.postDelayed(this::startKeepAlive, 5000);
+        }
+    }
+
+    /** 起 3090 桥：token 存 files/bridge.token，同时写进容器的 /root/.dsh/.bridge_token。 */
+    private void startBridge() {
+        bridgeToken = readOrCreateToken();
+        writeTokenIntoContainer();
+        bridge = new BridgeServer(new BridgeServer.Handler() {
+            @Override
+            public String onOverlay(String kind, String session, String text) {
+                long now = System.currentTimeMillis();
+                if ("clear".equals(kind)) {
+                    if (session == null || session.isEmpty() || session.equals(overlayOwner)) {
+                        if (overlayWindow != null) overlayWindow.hide();
+                        overlayOwner = "";
+                    }
+                    return "OK";
+                }
+                // 归属仲裁：一个会话占着悬浮条时，别的会话的更新直接丢给 BUSY，
+                // 否则两个会话会各写各的，屏幕上文字来回跳。
+                if (session != null && !session.isEmpty()) {
+                    boolean stale = now - overlayOwnerAt > OVERLAY_OWNER_TTL;
+                    if (!session.equals(overlayOwner) && !stale) {
+                        return "BUSY";
+                    }
+                    if (!session.equals(overlayOwner)) {
+                        appendLog("[overlay] 会话切换 -> " + session);
+                    }
+                    overlayOwner = session;
+                }
+                overlayOwnerAt = now;
+                if (overlayWindow == null || !OverlayWindow.canDraw(MainActivity.this)) {
+                    appendLog("[overlay] 收到 " + kind + " 但无悬浮窗权限，回 NO_PERMISSION");
+                    return "NO_PERMISSION";
+                }
+                if (appForeground) {
+                    // 人就在 App 里看着，别再糊一条条到屏幕顶部挡视线
+                    return "OK";
+                }
+                appendLog("[overlay] 收到 " + kind + " " + (text == null ? 0 : text.length()) + " 字");
+                boolean shown = overlayWindow.show(session, overlayLabel(kind, text));
+                if ("done".equals(kind)) overlayOwner = "";
+                return shown ? "OK" : "NO_PERMISSION";
+            }
+
+            @Override
+            public void onPluginStates(String loaded, String failed, String pending) {
+                appendLog("[bridge] 插件状态 已加载=" + loaded.length() + " 失败=" + failed + " 等待=" + pending);
+            }
+        }, bridgeToken);
+        bridge.start();
+        appendLog("[bridge] 3090 已启动，悬浮条权限=" + OverlayWindow.canDraw(this));
+        if (!OverlayWindow.canDraw(this)) {
+            main.postDelayed(() -> ensureOverlayPermission(true), 1500);
+        }
+    }
+
+    /** 长按状态栏出的菜单：常用维护动作都收在这里，不占界面。 */
+    private void showMenu() {
+        appendLog("[menu] open");
+        final String[] items = {"会话列表", "终端", "局域网地址", "重启 dsh", "查看日志", "导出备份", "导入备份", "测试悬浮条", "设置", "开源许可"};
+        final android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.parseColor("#F71C1410"));
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), Color.parseColor("#33F7C9D8"));
+        card.setBackground(bg);
+        card.setPadding(dp(6), dp(6), dp(6), dp(10));
+        // 标题（拖动把手）
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        titleRow.setPadding(dp(16), dp(14), dp(16), dp(10));
+        TextView title = new TextView(this);
+        title.setText("FNDSH");
+        title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTextColor(Color.parseColor("#F7C9D8"));
+        title.setLetterSpacing(0.04f);
+        titleRow.addView(title);
+        TextView hint = new TextView(this);
+        hint.setText("可拖动");
+        hint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10);
+        hint.setTextColor(Color.parseColor("#8A7B70"));
+        LinearLayout.LayoutParams lpHint = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHint.leftMargin = dp(10);
+        titleRow.addView(hint, lpHint);
+        card.addView(titleRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        for (int i = 0; i < items.length; i++) {
+            final int which = i;
+            TextView it = new TextView(this);
+            it.setText(items[i]);
+            it.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15);
+            it.setTextColor(Color.parseColor("#EDE6E0"));
+            it.setPadding(dp(22), dp(14), dp(22), dp(14));
+            it.setOnClickListener(v -> {
+                dialog.dismiss();
+                switch (which) {
+                    case 0: showHome(); break;
+                    case 1: startActivity(new Intent(this, ShellActivity.class)); break;
+                    case 2: showLanAddress(); break;
+                    case 3: requestRestart("menu"); break;
+                    case 4: showLogPanel(); break;
+                    case 5: exportBackup(); break;
+                    case 6: importBackup(); break;
+                    case 7: testOverlay(); break;
+                    case 8: showSettings(); break;
+                    default: showNotices(); break;
+                }
+            });
+            card.addView(it, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        dialog.setContentView(card);
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            android.view.Window w = dialog.getWindow();
+            w.setLayout(dp(250), android.view.WindowManager.LayoutParams.WRAP_CONTENT);
+            w.setGravity(android.view.Gravity.CENTER);
+        }
+        dragByTitle(dialog, titleRow);
+    }
+    /** 按住标题栏拖动整个菜单。 */
+    private void dragByTitle(final android.app.Dialog dialog, View handle) {
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY;
+            int startX, startY;
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                android.view.Window w = dialog.getWindow();
+                if (w == null) return false;
+                android.view.WindowManager.LayoutParams lp =
+                        (android.view.WindowManager.LayoutParams) w.getAttributes();
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        downX = e.getRawX();
+                        downY = e.getRawY();
+                        startX = lp.x;
+                        startY = lp.y;
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        lp.x = startX + (int) (e.getRawX() - downX);
+                        lp.y = startY + (int) (e.getRawY() - downY);
+                        w.setAttributes(lp);
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+    }
+
+    /** 版本号文本。 */
+    private String versionText() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return "v" + pi.versionName;
+        } catch (Exception e) {
+            return "FNDSH";
+        }
+    }
+
+    /** 悬浮窗权限是否已给；没给时可引导去系统设置。 */
+    private boolean ensureOverlayPermission(boolean jump) {
+        boolean ok = android.provider.Settings.canDrawOverlays(this);
+        if (!ok && jump) {
+            new android.app.AlertDialog.Builder(this, R.style.DshDialog)
+                    .setTitle("需要「显示在其他应用上层」")
+                    .setMessage("悬浮条要盖在 dsh 界面上，需要这个权限。点「去开启」，打开 FNDSH 的开关即可。")
+                    .setPositiveButton("去开启", (d, w) -> openOverlaySettings())
+                    .setNegativeButton("稍后", null)
+                    .show();
+        }
+        return ok;
+    }
+
+    private void openOverlaySettings() {
+        try {
+            startActivity(new Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            toast("请手动到 设置→应用→FNDSH→显示在其他应用上层 打开");
+        }
+    }
+
+    /** 设置面板。 */
+    private void showSettings() {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(6), dp(6), dp(6), dp(20));
+
+        boolean ok = ensureOverlayPermission(false);
+        list.addView(settingsRow("悬浮条",
+                ok ? "已授权「显示在其他应用上层」" : "未授权，点这里去开启",
+                ok ? "#8FCB9B" : "#F2A08C",
+                v -> { if (!ensureOverlayPermission(true)) openOverlaySettings(); }));
+
+        list.addView(settingsRow("测试悬浮条", "发一条测试消息，看是否显示", "#B5A79D",
+                v -> testOverlay()));
+        list.addView(settingsRow("局域网地址", "让电脑或平板访问这台手机上的 dsh", "#B5A79D",
+                v -> showLanAddress()));
+        list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
+                v -> closeOverlay()));
+        list.addView(settingsRow("运行日志", "看 dsh 的输出和 App 自己的诊断日志", "#B5A79D",
+                v -> showLogPanel()));
+        list.addView(settingsRow("开源许可", "第三方组件与许可证", "#B5A79D",
+                v -> showNotices()));
+        list.addView(settingsRow("关于 DSHApp", "版本 " + versionText() + " · 本地运行 dsh", "#B5A79D",
+                v -> toast("DSHApp " + versionText() + "\n本地运行 DeepSeek Harness\n所有数据都存在这台手机上")));
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(list);
+        openOverlay(panelShell("设置", sv));
+    }
+
+    /** 设置里的单行。 */
+    private View settingsRow(String title, String sub, String subColor, View.OnClickListener onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.parseColor("#1C1410"));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), Color.parseColor("#26F7C9D8"));
+        row.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        row.setLayoutParams(lp);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTextColor(Color.parseColor("#EDE6E0"));
+        row.addView(t);
+
+        TextView s2 = new TextView(this);
+        s2.setText(sub);
+        s2.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        s2.setTextColor(Color.parseColor(subColor));
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp2.topMargin = dp(4);
+        row.addView(s2, lp2);
+
+        row.setOnClickListener(onClick);
+        return row;
+    }
+
+    /** 打开一个覆盖层面板（带返回按钮）。 */
+    private void openOverlay(View panel) {
+        if (overlayHost == null) return;
+        // 只把面板提到最上层；不要动启动页——启动页一旦被收掉，
+        // 返回时 dsh 还没就绪就是一片黑屏
+        overlayHost.bringToFront();
+        overlayHost.removeAllViews();
+        overlayHost.addView(panel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlayHost.setVisibility(View.VISIBLE);
+        if (menuBtn != null) menuBtn.setVisibility(View.GONE);
+    }
+    private void closeOverlay() {
+        if (overlayHost == null) return;
+        overlayHost.removeAllViews();
+        overlayHost.setVisibility(View.GONE);
+        // 启动页还在时不要露出悬浮球（它属于"工作台"状态）
+        if (menuBtn != null) {
+            menuBtn.setVisibility(splashDismissed ? View.VISIBLE : View.GONE);
+        }
+    }
+    /** 面板外壳：顶部一条（返回 + 标题），下面是内容。 */
+    private LinearLayout panelShell(String title, View content) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#231710"), Color.parseColor("#150E0A"), Color.parseColor("#0E0906")});
+        box.setBackground(g);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(Color.parseColor("#24190F"));
+        bar.setPadding(dp(10), dp(10), dp(14), dp(10));
+        TextView back = new TextView(this);
+        back.setText("\u2039 返回");
+        back.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15);
+        back.setTextColor(Color.parseColor("#F2A08C"));
+        back.setPadding(dp(8), dp(6), dp(12), dp(6));
+        back.setOnClickListener(v -> closeOverlay());
+        bar.addView(back);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTextColor(Color.parseColor("#E8E0DA"));
+        bar.addView(t);
+        box.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        box.setOnClickListener(v -> { });
+        return box;
+    }
+    /** 原生首页：会话列表 + 新建会话。会话从页面 DOM 抓，点击时点回同一个节点。 */
+    private void showHome() {
+        appendLog("[home] open");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(Color.parseColor("#140F0C"));
+
+        homeList = new LinearLayout(this);
+        homeList.setOrientation(LinearLayout.VERTICAL);
+        homeList.setPadding(dp(6), dp(6), dp(6), dp(18));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(homeList);
+
+        LinearLayout shell = panelShell("会话列表", sv);
+
+        // 顶部一排操作
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(dp(10), dp(10), dp(10), dp(4));
+
+        TextView add = new TextView(this);
+        add.setText("＋ 新建会话");
+        add.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+        add.setTextColor(Color.parseColor("#F2A6BE"));
+        add.setPadding(dp(10), dp(8), dp(18), dp(8));
+        add.setOnClickListener(v -> {
+            jsClick("[aria-label=\"新建会话\"]");
+            closeOverlay();
+        });
+        actions.addView(add);
+
+        TextView refresh = new TextView(this);
+        refresh.setText("刷新");
+        refresh.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+        refresh.setTextColor(Color.parseColor("#B5A79D"));
+        refresh.setPadding(dp(10), dp(8), dp(10), dp(8));
+        refresh.setOnClickListener(v -> loadSessions());
+        actions.addView(refresh);
+
+        shell.addView(actions, 1, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        homePanel = shell;
+        appendLog("[home] shell built");
+        openOverlay(homePanel);
+        appendLog("[home] overlay shown");
+        loadSessions();
+    }
+
+    /** 让页面执行一段选择器点击（找不到就什么也不做）。 */
+    private void jsClick(String selector) {
+        if (web == null) return;
+        web.evaluateJavascript(
+                "(function(){var e=document.querySelector('" + selector + "');if(e){e.click();return 'ok';}return 'no';})()",
+                null);
+    }
+
+    /** 从页面 DOM 里抓会话条目，渲染成原生列表。 */
+    /**
+     * 会话列表：不再抓 DOM（dsh 的侧栏没展开时页面上根本没有会话节点），
+     * 直接调 dsh 自己的 RPC：POST /api/session/list
+     * 信封是 {type:"client-request", rpcId, method, payload:{args:{_request:{}}}}，
+     * 返回里 projections.values.title 就是会话标题。
+     */
+    private void loadSessions() {
+        if (web == null || homeList == null) return;
+        // evaluateJavascript 不等 Promise，所以用同步 XHR（WebView 里可用）
+        final String js = "(function(){try{"
+                + "var body=JSON.stringify({type:'client-request',rpcId:'app',"
+                + "method:'session/list',payload:{args:{_request:{}}}});"
+                + "var x=new XMLHttpRequest();"
+                + "x.open('POST','/api/session/list',false);"
+                + "x.setRequestHeader('content-type','application/json');"
+                + "x.send(body);"
+                + "if(x.status!==200)return '[]';"
+                + "var j=JSON.parse(x.responseText);"
+                + "var v=j&&j.result&&j.result.value;"
+                + "if(!v||!v.items)return '[]';"
+                + "var arr=v.items.map(function(it){"
+                + "var pv=it.projections&&it.projections.values||{};"
+                + "var t=(pv.title||'').trim()||'(未命名会话)';"
+                + "return {t:t,u:it.updatedAt||0};});"
+                + "arr.sort(function(a,b){return b.u-a.u;});"
+                + "return JSON.stringify(arr.slice(0,50).map(function(o){return o.t;}));"
+                + "}catch(e){return '[]';}})()";
+        web.evaluateJavascript(js, value -> {
+            if (value == null) return;
+            String raw = value;
+            try {
+                if (raw.startsWith("\"")) {
+                    raw = new org.json.JSONTokener(raw).nextValue().toString();
+                }
+                org.json.JSONArray arr = new org.json.JSONArray(raw);
+                ui(() -> renderSessions(arr));
+            } catch (Exception e) {
+                appendLog("[sessions] 解析失败 " + e);
+                ui(() -> renderSessions(new org.json.JSONArray()));
+            }
+        });
+    }
+
+
+    private void renderSessions(org.json.JSONArray arr) {
+        if (homeList == null) return;
+        homeList.removeAllViews();
+        if (arr.length() == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("还没有抓到会话。可以先点上面的「＋ 新建会话」。");
+            empty.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            empty.setTextColor(Color.parseColor("#8A7B70"));
+            empty.setPadding(dp(14), dp(18), dp(14), dp(18));
+            homeList.addView(empty);
+            return;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            final int idx = i;
+            final String title;
+            try {
+                title = arr.getString(i);
+            } catch (Exception e) {
+                continue;
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            android.graphics.drawable.GradientDrawable rbg = new android.graphics.drawable.GradientDrawable();
+            rbg.setColor(Color.parseColor("#1C1410"));
+            rbg.setCornerRadius(dp(12));
+            rbg.setStroke(dp(1), Color.parseColor("#26F7C9D8"));
+            row.setBackground(rbg);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(8);
+            row.setLayoutParams(lp);
+
+            TextView tv = new TextView(this);
+            tv.setText(title);
+            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            tv.setTextColor(Color.parseColor("#EDE6E0"));
+            tv.setMaxLines(2);
+            row.addView(tv);
+
+            row.setOnClickListener(v -> {
+                // 点回页面上同下标的节点
+                if (web == null) return;
+                web.evaluateJavascript("(function(){try{"
+                        + "var all=document.querySelectorAll('[class*=\"_session\"],[class*=\"_row\"]');"
+                        + "var res=[],seen=[];"
+                        + "for(var i=0;i<all.length;i++){var e=all[i];"
+                        + "var t=(e.innerText||'').replace(/\s+/g,' ').trim();"
+                        + "if(!t||t.length<1||t.length>60)continue;"
+                        + "if(e.querySelector('[class*=\"_session\"],[class*=\"_row\"]'))continue;"
+                        + "if(seen.indexOf(t)>=0)continue;seen.push(t);res.push(e);}"
+                        + "if(res[" + idx + "]){res[" + idx + "].click();return 'ok';}return 'no';"
+                        + "}catch(e){return 'err';}})()", null);
+                closeOverlay();
+            });
+            homeList.addView(row);
+        }
+    }
+
+    /** 查看 app.log（尾部 400 行）。 */
+    private void showLogPanel() {
+        if (logPanel == null) {
+            TextView tv = new TextView(this);
+            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            tv.setTextColor(Color.parseColor("#D8CFC8"));
+            tv.setPadding(dp(14), dp(12), dp(14), dp(30));
+            tv.setTextIsSelectable(true);
+            ScrollView sv = new ScrollView(this);
+            sv.setBackgroundColor(Color.parseColor("#140F0C"));
+            sv.addView(tv);
+            logPanel = panelShell("运行日志", sv);
+            logPanel.setTag(tv);
+        }
+        TextView tv = (TextView) logPanel.getTag();
+        tv.setText(tailFile(appLogFile, 400));
+        openOverlay(logPanel);
+        final ScrollView sv = (ScrollView) ((LinearLayout) logPanel).getChildAt(1);
+        sv.post(() -> sv.fullScroll(View.FOCUS_DOWN));
+    }
+    /** 读文件尾部若干行。 */
+    private String tailFile(java.io.File f, int maxLines) {
+        if (f == null || !f.isFile()) return "（还没有日志）";
+        try {
+            java.util.List<String> all = java.nio.file.Files.readAllLines(f.toPath(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            int from = Math.max(0, all.size() - maxLines);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < all.size(); i++) sb.append(all.get(i)).append('\n');
+            return sb.length() == 0 ? "（日志为空）" : sb.toString();
+        } catch (Exception e) {
+            return "读取日志失败：" + e;
+        }
+    }
+    /** 开源许可：Markdown 渲染 + 返回按钮（不再替换主 WebView）。 */
+    private void showNoticesRendered() {
+        try (java.io.InputStream in = getAssets().open("THIRD-PARTY-NOTICES.md")) {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            String html = Markdown.page(bos.toString("UTF-8"));
+            android.webkit.WebView w = new android.webkit.WebView(this);
+            w.setBackgroundColor(Color.parseColor("#140F0C"));
+            w.getSettings().setJavaScriptEnabled(false);
+            w.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+            if (noticesPanel == null) noticesPanel = panelShell("开源许可", w);
+            openOverlay(noticesPanel);
+        } catch (Exception e) {
+            toast("读取开源许可失败：" + e.getMessage());
+        }
+    }
+    private void toast(String text) {
+        android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show();
+    }
+
+
+    /** 开源许可：把随包分发的 THIRD-PARTY-NOTICES.md 显示出来（MIT 合规要求）。 */
+    private void showNotices() {
+        showNoticesRendered();
+    }
+
+    /** dsh 拒绝 0.0.0.0，局域网要绑定具体网卡地址；这里做成显式开关。 */
+    private void showLanAddress() {
+        if ("127.0.0.1".equals(bindHost)) {
+            final String ip = localIp();
+            if (ip == null) {
+                line("没拿到局域网 IP（可能没连 Wi-Fi）");
+                return;
+            }
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("开启局域网访问")
+                    .setMessage("dsh 不允许绑定 0.0.0.0（安全限制），要绑定到具体地址：\n\n" + ip + ":3080\n\n开启后会重启 dsh；手机换网络后地址会变，需要重开一次。")
+                    .setPositiveButton("绑定并重启", (d, w) -> {
+                        bindHost = ip;
+                        getPreferences(MODE_PRIVATE).edit().putString("bindHost", ip).apply();
+                        requestRestart("menu");
+                    })
+                    .setNegativeButton("算了", null)
+                    .show();
+            return;
+        }
+        String lan = shareUrl();
+        if (lan == null) {
+            String ip = localIp();
+            if (ip == null) {
+                line("没拿到局域网地址（可能没连 Wi-Fi）");
+                return;
+            }
+            lan = "http://" + ip + ":3080/";
+        }
+        final String shown = lan;
+        boolean hasToken = shown.contains("token=");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("局域网访问")
+                .setMessage(shown + (hasToken
+                        ? "\n\n同网段的电脑/平板用浏览器打开这个地址即可（已带 token，直接能进）。"
+                        : "\n\n⚠ 这条没有 token，浏览器会报 authentication required。\n点「重启 dsh」重新生成带 token 的链接。"))
+                .setPositiveButton("复制", (d, w) -> {
+                    android.content.ClipboardManager clipboard =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("dsh", shown));
+                    line("已复制局域网地址");
+                })
+                // 开了就要能关：回到只绑本机，重启 dsh
+                .setNeutralButton("关闭局域网", (d, w) -> new android.app.AlertDialog.Builder(this)
+                        .setTitle("关闭局域网访问")
+                        .setMessage("改回只绑 127.0.0.1，局域网里的其它设备就连不上了 · 会重启 dsh")
+                        .setPositiveButton("关闭并重启", (d2, w2) -> {
+                            bindHost = "127.0.0.1";
+                            getPreferences(MODE_PRIVATE).edit().putString("bindHost", bindHost).apply();
+                            lanUrl = null;
+                            authUrl = "";
+                            appendLog("[lan] 关闭局域网，回到 127.0.0.1");
+                            requestRestart("lan-off");
+                        })
+                        .setNegativeButton("算了", null)
+                        .show())
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    /** 给外部设备复制的地址：取 dsh 打印的带 token 链接，把主机名换成当前绑定地址。 */
+    private String shareUrl() {
+        String u = authUrl;
+        if (u == null || u.isEmpty()) return null;
+        int scheme = u.indexOf("://");
+        if (scheme < 0) return null;
+        int slash = u.indexOf('/', scheme + 3);
+        String tail = slash > 0 ? u.substring(slash) : "/";
+        return "http://" + bindHost + ":3080" + tail;
+    }
+
+    /** 偏好里存的绑定地址在当前网络下是否还存在；换网后旧 IP 会失效，启动前要校验。 */
+    private boolean hostStillAvailable(String host) {
+        if (host == null || host.isEmpty() || "127.0.0.1".equals(host)) return true;
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> nics =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (nics.hasMoreElements()) {
+                java.net.NetworkInterface nic = nics.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> addrs = nic.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress a = addrs.nextElement();
+                    if (a instanceof java.net.Inet4Address && host.equals(a.getHostAddress())) return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    /** 本机 Wi-Fi/以太网 IPv4，取不到返回 null。 */
+    private String localIp() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> interfaces =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                java.net.NetworkInterface nic = interfaces.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> addresses = nic.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    java.net.InetAddress address = addresses.nextElement();
+                    if (address instanceof java.net.Inet4Address) {
+                        String host = address.getHostAddress();
+                        if (host != null && !host.startsWith("127.")) return host;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void testOverlay() {
+        boolean ok = overlayWindow != null
+                && overlayWindow.show("测试", "悬浮条工作正常：这条能看见就说明窗口和权限都通了");
+        line(ok ? "已弹出测试悬浮条" : "悬浮条弹不出来：没有「显示在其他应用上层」权限");
+        appendLog("[overlay] 自检: " + (ok ? "已显示" : "没有权限"));
+    }
+
+    /** 导出：只打包 .dsh 与工作区，落到系统「下载/DSHApp」。 */
+    private void exportBackup() {
+        new Thread(() -> {
+            String name = Backup.defaultName();
+            ui(() -> toast("正在导出备份…"));
+            try {
+                android.content.ContentValues values = new android.content.ContentValues();
+                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+                values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/DSHApp");
+                android.net.Uri target = getContentResolver()
+                        .insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (target == null) throw new IOException("无法在「下载」里创建文件");
+                long size;
+                try (java.io.OutputStream out = getContentResolver().openOutputStream(target)) {
+                    if (out == null) throw new IOException("打不开输出流");
+                    size = Backup.export(this, out, text -> ui(() -> line(text)));
+                }
+                appendLog("[backup] 导出完成 " + name + " " + (size / 1048576) + " MB");
+                ui(() -> toast("备份已存到 下载/DSHApp/" + name));
+            } catch (Exception e) {
+                appendLog("[backup] 导出失败: " + e);
+                ui(() -> {
+                    toast("导出失败：" + e.getMessage());
+                    setExpanded(true);
+                });
+            }
+        }, "dsh-backup").start();
+    }
+
+    private void importBackup() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQUEST_RESTORE);
+        } catch (Exception e) {
+            appendLog("[backup] 打不开文件选择器: " + e);
+        }
+    }
+
+    /** 还原：解到容器里，然后重启 dsh 让它读新数据。 */
+    private void restoreFrom(android.net.Uri uri) {
+        new Thread(() -> {
+            ui(() -> line("正在导入备份…"));
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("读不到备份文件");
+                int count = Backup.restore(this, in, text -> ui(() -> line(text)));
+                appendLog("[backup] 还原 " + count + " 个文件");
+                ui(() -> line("已还原 " + count + " 个文件，正在重启 dsh…"));
+                requestRestart("restore");
+            } catch (Exception e) {
+                appendLog("[backup] 导入失败: " + e);
+                ui(() -> {
+                    line("导入失败：" + e.getMessage());
+                    setExpanded(true);
+                });
+            }
+        }, "dsh-restore").start();
+    }
+
+    /** 把插件推来的裸文本包一层人话，悬浮条上更好读。 */
+    private static String overlayLabel(String kind, String text) {
+        String body = text == null ? "" : text.trim();
+        if (body.isEmpty()) return "";
+        String head;
+        switch (kind == null ? "" : kind) {
+            case "line": head = "生成中"; break;
+            case "tool": head = "执行命令"; break;
+            case "done": head = "完成"; break;
+            default: head = "状态"; break;
+        }
+        return head + " · " + body;
+    }
+
+    private String readOrCreateToken() {
+        File file = new File(getFilesDir(), "bridge.token");
+        if (file.isFile()) {
+            String existing = BridgeServer.readToken(file);
+            if (existing != null && existing.length() >= 16) return existing;
+        }
+        byte[] random = new byte[24];
+        new java.security.SecureRandom().nextBytes(random);
+        StringBuilder hex = new StringBuilder();
+        for (byte b : random) hex.append(String.format("%02x", b));
+        String token = hex.toString();
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "写 token 失败", e);
+        }
+        return token;
+    }
+
+    private void writeTokenIntoContainer() {
+        File target = new File(Bootstrap.rootfs(this), "root/.dsh/.bridge_token");
+        try {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+                out.write(bridgeToken.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (IOException e) {
+            appendLog("[bridge] 写 .bridge_token 失败: " + e);
+        }
+    }
+
+    /** 悬浮窗权限只自动申请一次，避免每次启动都弹设置页。 */
+    private void requestOverlayPermissionOnce() {
+        if (OverlayWindow.canDraw(this)) return;
+        File mark = new File(getFilesDir(), ".overlay-asked");
+        if (mark.isFile()) {
+            appendLog("[bridge] 还没有悬浮窗权限（设置 > 应用 > 特殊权限 > 显示在其他应用上层）");
+            return;
+        }
+        try {
+            Intent intent = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(mark)) {
+                out.write("v1".getBytes());
+            }
+        } catch (Exception e) {
+            appendLog("[bridge] 打不开悬浮窗授权页: " + e);
+        }
+    }
+
+    /** 上次崩溃的现场：直接展开在屏幕上，不用连 adb。 */
+    private void showLastCrash() {
+        File crash = new File(getFilesDir(), "crash.log");
+        if (!crash.isFile()) return;
+        try {
+            byte[] data = java.nio.file.Files.readAllBytes(crash.toPath());
+            String text = new String(data, StandardCharsets.UTF_8);
+            File archived = new File(getFilesDir(), "crash.last.log");
+            crash.renameTo(archived);
+            appendLog("===== 上次崩溃 =====");
+            for (String l : text.split("\n")) appendLog(l);
+            appendLog("===== 上次崩溃结束 =====");
+            line("上次启动崩过，日志已展开");
+            setExpanded(true);
+        } catch (IOException e) {
+            Log.w(TAG, "读崩溃日志失败", e);
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configureWeb() {
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setSupportZoom(false);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setAllowContentAccess(true);   // 选择器回的是 content:// ，不开这个上传会静默失败
+        s.setAllowFileAccess(true);
+        s.setAllowFileAccessFromFileURLs(false);
+        s.setAllowUniversalAccessFromFileURLs(false);
+        s.setUserAgentString(s.getUserAgentString() + " DSHApp/0.1");
+        web.setLongClickable(true);
+        web.setHapticFeedbackEnabled(false);
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(
+                    WebView view, android.webkit.WebResourceRequest request) {
+                // 只改首页：把垫片插进 <head>，保证跑在 dsh 自己的脚本之前。
+                if (!request.isForMainFrame()) return null;
+                String url = request.getUrl().toString();
+                appendLog("[intercept] 主框架请求 " + url.replaceAll("token=[^&]+", "token=***"));
+                if (!isAppUrl(url)) {
+                    appendLog("[intercept] 非本机 dsh，放行");
+                    return null;
+                }
+                if (url.contains("/assets/") || url.contains("/plugins/")) return null;
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                    c.setConnectTimeout(10_000);
+                    c.setReadTimeout(20_000);
+                    c.setInstanceFollowRedirects(false);
+                    String cookie = android.webkit.CookieManager.getInstance().getCookie(url);
+                    if (cookie != null) c.setRequestProperty("Cookie", cookie);
+                    int code = c.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        // 关键：自己跟完重定向，否则「注入垫片」那条分支永远走不到，
+                        // 垫片只能靠 onPageStarted 的 evaluateJavascript 抢跑（时快时慢，会卡死）。
+                        String location = c.getHeaderField("Location");
+                        String setCookie = c.getHeaderField("Set-Cookie");
+                        c.disconnect();
+                        appendLog("[intercept] 跟随 " + code + " -> " + location);
+                        if (location == null) return null;
+                        java.net.URL next = new java.net.URL(new java.net.URL(url), location);
+                        java.net.HttpURLConnection c2 = (java.net.HttpURLConnection) next.openConnection();
+                        c2.setConnectTimeout(10_000);
+                        c2.setReadTimeout(20_000);
+                        c2.setInstanceFollowRedirects(false);
+                        if (setCookie != null) {
+                            int semi = setCookie.indexOf(';');
+                            String kv = semi > 0 ? setCookie.substring(0, semi) : setCookie;
+                            // 关键：把 fence 下发的 cookie 交给 WebView，
+                            // 否则页面里的 /api 请求全 401（表现为 connection lost / 没有回复）
+                            try {
+                                android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+                                cm.setCookie(next.toString(), kv);
+                                cm.setCookie(baseUrl() + "/", kv);
+                                cm.flush();
+                                appendLog("[intercept] 已写入鉴权 cookie");
+                            } catch (Exception ce) {
+                                appendLog("[intercept] 写 cookie 失败: " + ce);
+                            }
+                            c2.setRequestProperty("Cookie", kv);
+                        } else {
+                            String cookie2 = android.webkit.CookieManager.getInstance().getCookie(next.toString());
+                            if (cookie2 != null) c2.setRequestProperty("Cookie", cookie2);
+                        }
+                        int code2 = c2.getResponseCode();
+                        String type2 = c2.getContentType();
+                        if (code2 != 200 || type2 == null || !type2.contains("text/html")) {
+                            appendLog("[intercept] 重定向后 HTTP " + code2 + " / " + type2 + "，放行");
+                            c2.disconnect();
+                            return null;
+                        }
+                        java.io.ByteArrayOutputStream buf2 = new java.io.ByteArrayOutputStream();
+                        try (java.io.InputStream in2 = c2.getInputStream()) {
+                            byte[] ch = new byte[16 * 1024];
+                            int n2;
+                            while ((n2 = in2.read(ch)) > 0) buf2.write(ch, 0, n2);
+                        }
+                        c2.disconnect();
+                        String html2 = Polyfills.inject(new String(buf2.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
+                        appendLog("[inject] 跟随重定向后注入垫片（" + html2.length() + " 字节）");
+                        java.util.Map<String, String> h2 = new java.util.HashMap<>();
+                        h2.put("Cache-Control", "no-store");
+                        return new android.webkit.WebResourceResponse("text/html", "utf-8", 200, "OK",
+                                h2, new java.io.ByteArrayInputStream(html2.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    }
+                    if (code != 200) {
+                        appendLog("[intercept] HTTP " + code + "，交给 WebView 自己走");
+                        c.disconnect();
+                        return null;
+                    }
+                    String type = c.getContentType();
+                    if (type == null || !type.contains("text/html")) {
+                        appendLog("[intercept] 不是 HTML（" + type + "），放行");
+                        return null;
+                    }
+                    java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+                    try (java.io.InputStream in = c.getInputStream()) {
+                        byte[] chunk = new byte[16 * 1024];
+                        int n;
+                        while ((n = in.read(chunk)) > 0) buffer.write(chunk, 0, n);
+                    }
+                    String html = Polyfills.inject(new String(buffer.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
+                    appendLog("[inject] 已向首页注入兼容垫片（" + html.length() + " 字节）");
+                    java.util.Map<String, String> headers = new java.util.HashMap<>();
+                    headers.put("Cache-Control", "no-store");
+                    return new android.webkit.WebResourceResponse("text/html", "utf-8", 200, "OK",
+                            headers, new java.io.ByteArrayInputStream(html.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                } catch (Exception e) {
+                    appendLog("[inject] 首页注入失败，退回原始页面: " + e);
+                    return null;
+                }
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                // 调试开关：files/noinject 存在时跳过注入（排查「注入导致服务端卡死」用）
+                boolean skipInject = new java.io.File(getFilesDir(), "noinject").exists();
+                if (skipInject) {
+                    appendLog("[inject] 已按 noinject 标记跳过注入");
+                } else {
+                    String js = InjectedCss.js(getFilesDir());
+                    try (FileOutputStream fo = new FileOutputStream(new java.io.File(getFilesDir(), "inject.js"))) {
+                        fo.write(js.getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception ignored) {
+                    }
+                    view.evaluateJavascript(js, null);
+                }
+                fileCallback = null;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                appendLog("[webview] 页面加载完成 " + url.replaceAll("token=[^&]+", "token=***"));
+                checkBody(view, url, 0);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                appendLog("[webview] 渲染进程没了 didCrash=" + detail.didCrash());
+                line("界面崩了，正在自动恢复…");
+                // 自己处理，别让系统连 App 一起收拾；然后重建 WebView（dsh 服务还在）
+                try {
+                    if (rootView != null) rootView.removeView(view);
+                    view.destroy();
+                } catch (Exception ignored) {
+                }
+                web = null;
+                toast("界面进程崩溃，正在恢复…");
+                main.postDelayed(() -> {
+                    if (!isFinishing()) recreate();
+                }, 800);
+                return true;
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<android.net.Uri[]> callback,
+                                             android.webkit.WebChromeClient.FileChooserParams params) {
+                // 没有这段，页面里的 <input type=file> 点了毫无反应。
+                // 上一个回调若还没应答就覆盖，页面会一直卡在 pending（第二次点没反应）。
+                appendLog("[upload] 页面请求选文件 mode=" + params.getMode()
+                        + " accept=" + java.util.Arrays.toString(params.getAcceptTypes()));
+                if (fileCallback != null) {
+                    try {
+                        fileCallback.onReceiveValue(null);
+                    } catch (Exception ignored) {
+                    }
+                }
+                fileCallback = callback;
+                try {
+                    startActivityForResult(params.createIntent(), REQUEST_FILE);
+                    return true;
+                } catch (Exception e) {
+                    appendLog("[upload] 打不开选择器: " + e);
+                    fileCallback = null;
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage msg) {
+                appendLog("[console] " + msg.messageLevel() + " " + msg.message()
+                        + " @" + msg.sourceId() + ":" + msg.lineNumber());
+                return true;
+            }
+        });
+    }
+
+    /**
+     * SPA 有中间态（正文只有几十个字符），所以不能一加载完就判白屏。
+     * 这里延时复查：8 秒后还基本为空才提示，而且只提示、不重建页面
+     * （用 loadDataWithBaseURL 重建会让 origin 变成不透明的 data:，所有同源请求全废）。
+     */
+    private void checkBody(WebView view, String url, int attempt) {
+        view.evaluateJavascript(
+                "(document.body ? (document.body.innerText || '').length : -1)",
+                value -> {
+                    int n;
+                    try {
+                        n = Integer.parseInt(String.valueOf(value).replace("\"", "").trim());
+                    } catch (Exception e) {
+                        return;
+                    }
+                    if (n < 0) return;
+                    if (n < 40 && attempt < 4) {
+                        appendLog("[webview] 正文 " + n + " 字符，2 秒后复查（第 " + (attempt + 1) + " 次）");
+                        main.postDelayed(() -> checkBody(view, url, attempt + 1), 2_000);
+                        return;
+                    }
+                    if (n < 40) {
+                        appendLog("[webview] 复查后正文仍只有 " + n + " 字符");
+                        line("页面可能没渲染出来：WebView " + WebView.getCurrentWebViewPackage());
+                        setExpanded(true);
+                    } else {
+                        appendLog("[webview] 正文 " + n + " 字符，页面正常");
+                        line("已进入工作台");
+                        setExpanded(false);
+                        setSlim(true);
+                        // 等页面真正画出第一帧再撤启动页，否则会看到一下空屏
+                        main.postDelayed(this::dismissSplash, 320);
+                    }
+                });
+    }
+
+    /** 旧兜底（0.1.5 用过，实际会破坏同源，已停用，保留代码便于以后参考）。 */
+    private void reloadPatched(String url) {
+        if (patchedReload) return;
+        patchedReload = true;
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                c.setConnectTimeout(10_000);
+                c.setReadTimeout(20_000);
+                c.setInstanceFollowRedirects(true);
+                String cookie = android.webkit.CookieManager.getInstance().getCookie(url);
+                appendLog("[fallback] 自己取首页，cookie=" + (cookie == null ? "无" : "有"));
+                if (cookie != null) c.setRequestProperty("Cookie", cookie);
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    appendLog("[fallback] 取首页失败 HTTP " + code);
+                    return;
+                }
+                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+                try (java.io.InputStream in = c.getInputStream()) {
+                    byte[] chunk = new byte[16 * 1024];
+                    int n;
+                    while ((n = in.read(chunk)) > 0) buffer.write(chunk, 0, n);
+                }
+                String html = Polyfills.inject(new String(buffer.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
+                appendLog("[fallback] 注入后 " + html.length() + " 字节，用 base URL 重新加载");
+                ui(() -> web.loadDataWithBaseURL(baseUrl() + "/", html, "text/html", "utf-8", null));
+            } catch (Exception e) {
+                appendLog("[fallback] 失败: " + e);
+            }
+        }, "dsh-fallback").start();
+    }
+
+    private void setExpanded(boolean expand) {
+        expanded = expand;
+        logBox.setVisibility(expand ? View.VISIBLE : View.GONE);
+        if (expand) logBox.post(() -> logBox.fullScroll(View.FOCUS_DOWN));
+    }
+
+    /** 首次启动入口。 */
+    private void boot() {
+        new Thread(this::bootInner, "dsh-boot").start();
+    }
+
+    /**
+     * 唯一的重启入口：串行 + 指数退避 + 熔断。
+     * 之前有 6 个入口各自 new Thread(boot)，并发时互杀 → 无限重启（实测 4278 次）。
+     */
+    private void requestRestart(String why) {
+        synchronized (restartGate) {
+            long now = System.currentTimeMillis();
+            if (restarting || now < nextRestartAt) {
+                appendLog("[restart] skip " + why + (restarting ? " (busy)" : " (backoff)"));
+                return;
+            }
+            if (now - restartWindowStart > 600_000L) {
+                restartWindowStart = now;
+                restartFailCount = 0;
+            }
+            if (++restartFailCount > 6) {
+                nextRestartAt = now + 600_000L;
+                appendLog("[restart] circuit-open 10min");
+                ui(() -> line("连续重启失败，已暂停自动重启。请点菜单里的「重启 dsh」。"));
+                return;
+            }
+            nextRestartAt = Math.max(now + 15_000L,
+                    now + Math.min(5_000L << Math.min(restartFailCount - 1, 6), 300_000L));
+            restarting = true;
+            appendLog("[restart] begin " + why + " #" + restartFailCount);
+        }
+        new Thread(() -> {
+            try {
+                dsh.stopAndWait(8_000);
+                rotateLogIfHuge();
+                bootedOnce = false;          // 这一次是显式重启，允许再启动
+                bootInner();
+            } catch (Exception e) {
+                appendLog("[restart] failed " + e);
+            } finally {
+                synchronized (restartGate) { restarting = false; }
+            }
+        }, "dsh-restart").start();
+    }
+
+    private void bootInner() {
+        if (bootedOnce) {
+            appendLog("[boot] already-booted skip");
+            return;
+        }
+        bootedOnce = true;
+        if (bootCount < 40 || bootCount % 50 == 0) {
+            StringBuilder st = new StringBuilder();
+            StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+            for (int i = 2; i < Math.min(frames.length, 6); i++) st.append(" <- ").append(frames[i].getMethodName());
+            appendLog("[boot] start #" + (++bootCount) + " thread=" + Thread.currentThread().getName() + st);
+        } else {
+            bootCount++;
+        }
+        try {
+            if (!hostStillAvailable(bindHost)) {
+                appendLog("[lan] 旧绑定地址 " + bindHost + " 已不存在（换网了），回退 127.0.0.1");
+                bindHost = "127.0.0.1";
+                getPreferences(MODE_PRIVATE).edit().putString("bindHost", bindHost).apply();
+            }
+            bootStartedAt = System.currentTimeMillis();
+            rotateLogIfHuge();
+            line("准备环境…");
+            Bootstrap.ensure(this, text -> ui(() -> {
+                line(text);
+                appendLog(text);
+            }));
+            line("DSHApp " + BuildConfig.VERSION_NAME + "：解包完成，启动 dsh web…");
+            dsh.host = bindHost;
+            appendLog("[lan] 绑定 " + bindHost);
+            // 注意：这里**不要**再 dsh.stop()。并发 boot 会互杀，导致 onExit→重启的死循环
+            // （实测出现过 4278 次重启）。停止与串行化统一由 requestRestart 负责。
+            if (dsh.isRunning()) return;
+            // 端口被残留进程占着会让新实例直接退出（实测 exit 159），先清掉并等它释放
+            if (portInUse(3080)) {
+                appendLog("[boot] 3080 被占用，清理残留进程");
+                Dsh.killStrays(this);
+                for (int i = 0; i < 25 && portInUse(3080); i++) {
+                    try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                }
+                if (portInUse(3080)) appendLog("[boot] 警告：3080 仍被占用");
+            }
+            startWatchdog();
+            dsh.start(this, new Dsh.Listener() {
+                @Override public void onLine(String text) {
+                    appendLog(text);
+                    int at = text.indexOf("(LAN: ");
+                    if (at >= 0 && lanUrl == null) {
+                        int end = text.indexOf(')', at);
+                        if (end > at) {
+                            lanUrl = text.substring(at + 6, end).trim();
+                            appendLog("[lan] " + lanUrl);
+                        }
+                    }
+                }
+
+                @Override public void onAuth(String url) {
+                    authSeen = true;
+                    authUrl = url;
+                    synchronized (restartGate) { restartFailCount = 0; }   // 只清计数，保留退避时间
+                    startKeepAlive();
+                    ui(() -> {
+                        line("已拿到鉴权链接，正在打开工作台");
+                        appendLog("打开: " + url.replaceAll("token=[^&]+", "token=***"));
+                        setExpanded(false);
+                        // dsh 打印鉴权链接时插件还没加载完；立刻 load 会让页面在服务端初始化
+                        // 过程中发请求（实测会把事件循环卡在 ppoll 上）。给一段预热时间。
+                        web.loadUrl(url);
+                    });
+                }
+
+                @Override public void onExit(int code) {
+                    ui(() -> {
+                        line("dsh 退出了（code=" + code + "），正在重启…");
+                        appendLog("[auto] dsh exit " + code);
+                    });
+                    requestRestart("exit " + code);
+                }
+            });
+            main.postDelayed(() -> {
+                if (!authSeen) {
+                    line("30 秒内没抓到鉴权链接，日志已展开");
+                    setExpanded(true);
+                }
+            }, 30_000);
+        } catch (Exception e) {
+            Log.e(TAG, "启动失败", e);
+            ui(() -> {
+                line("启动失败：" + e);
+                appendLog(Log.getStackTraceString(e));
+                setExpanded(true);
+            });
+        }
+    }
+
+    private void ui(Runnable r) {
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else main.post(r);
+    }
+    private void appendLog(String text) {
+        if (text == null) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> appendLog(text));
+            return;
+        }
+        if (log.length() > 80_000) log.delete(0, log.length() - 60_000);
+        log.append(text).append('\n');
+        logView.setText(log);
+        if (expanded) logBox.post(() -> logBox.fullScroll(View.FOCUS_DOWN));
+        try (FileOutputStream out = new FileOutputStream(appLogFile != null ? appLogFile : logFile, true)) {
+            out.write((text + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+    private void line(String text) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> line(text));
+            return;
+        }
+        bar.setText(text + "（点这一条可展开/收起日志）");
+        if (splashStage != null && !splashDismissed) splashStage.setText(text);
+    }
+    /** 进入工作台后隐藏状态条（日志从菜单进）。 */
+    private void setSlim(boolean slim) {
+        if (bar == null) return;
+        bar.setVisibility(slim ? View.GONE : View.VISIBLE);
+    }
+    /** 端口是否被占用。 */
+    private boolean portInUse(int port) {
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 400);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    /** app.log 太大就截断。 */
+    private void rotateLogIfHuge() {
+        try {
+            if (appLogFile != null && appLogFile.length() > 4L * 1024 * 1024) {
+                try (FileOutputStream fos = new FileOutputStream(appLogFile, false)) {
+                    fos.write("[log rotated]\n".getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+    /** 看门狗：每 5 秒发一次真 HTTP 请求，连续 3 次失败就重启 dsh。 */
+    private void startWatchdog() {
+        if (watchdogStarted) return;
+        watchdogStarted = true;
+        Thread t = new Thread(() -> {
+            int fails = 0;
+            while (!isFinishing() && !isDestroyed()) {
+                try {
+                    Thread.sleep(5_000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (System.currentTimeMillis() - bootStartedAt < 90_000) continue;
+                if (System.currentTimeMillis() - lastWatchdogRestart < 20_000) continue;
+                if (httpAlive()) {
+                    fails = 0;
+                } else {
+                    fails++;
+                    appendLog("[watchdog] probe-fail " + fails + "/3");
+                    if (fails >= 3) {
+                        fails = 0;
+                        lastWatchdogRestart = System.currentTimeMillis();
+                        ui(() -> {
+                            appendLog("[watchdog] 连续无响应，自动重启 dsh");
+                            toast("dsh 没响应，正在自动重启…");
+                            line("dsh 无响应，已自动重启（约需 2 分钟）…");
+                            requestRestart("watchdog");
+                        });
+                    }
+                }
+            }
+        }, "dsh-watchdog");
+        t.setDaemon(true);
+        t.start();
+    }
+    /** 发一个真实的 HTTP 请求判断服务是否活着（只看 connect 不够：backlog 满时握手也会成功）。 */
+    private boolean httpAlive() {
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress(bindHost, 3080), 2000);
+            s.setSoTimeout(3000);
+            java.io.OutputStream out = s.getOutputStream();
+            out.write(("GET / HTTP/1.1\r\nHost: " + bindHost + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+            java.io.InputStream in = s.getInputStream();
+            return in.read() > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    private int dp(int v) {
+        return Math.round(getResources().getDisplayMetrics().density * v);
+    }
+    /** 仿 DSH 的启动页：暗底、logo、粉色进度条、阶段文字。 */
+    private View buildSplash() {
+        // 外层 FrameLayout：中间内容居中，底部条贴屏幕底
+        FrameLayout outer = new FrameLayout(this);
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#231710"), Color.parseColor("#150E0A"), Color.parseColor("#0E0906")});
+        outer.setBackground(g);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(android.view.Gravity.CENTER);
+        android.widget.ImageView logo = new android.widget.ImageView(this);
+        logo.setImageResource(R.drawable.splash_logo);
+        LinearLayout.LayoutParams lpLogo = new LinearLayout.LayoutParams(dp(96), dp(96));
+        lpLogo.bottomMargin = dp(22);
+        box.addView(logo, lpLogo);
+        TextView title = new TextView(this);
+        title.setText("FNDSH");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        title.setTextColor(Color.parseColor("#F3E9E2"));
+        title.setLetterSpacing(0.08f);
+        title.setGravity(android.view.Gravity.CENTER);
+        box.addView(title);
+        TextView sub = new TextView(this);
+        sub.setText("DeepSeek Harness · 本地运行");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setTextColor(Color.parseColor("#B5A79D"));
+        sub.setGravity(android.view.Gravity.CENTER);
+        LinearLayout.LayoutParams lpSub = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpSub.topMargin = dp(6);
+        box.addView(sub, lpSub);
+        // 细进度线：自己画一条平滑扫光（系统 indeterminate 会随布局刷新重启，看着像闪）
+        FrameLayout lineBox = new FrameLayout(this);
+        lineBox.setClipChildren(true);
+        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
+        track.setColor(Color.parseColor("#2A1E18"));
+        track.setCornerRadius(dp(2));
+        lineBox.setBackground(track);
+
+        splashSpark = new View(this);
+        android.graphics.drawable.GradientDrawable spark = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Color.parseColor("#00F2A6BE"), Color.parseColor("#F2A6BE"), Color.parseColor("#00F2A6BE")});
+        spark.setCornerRadius(dp(2));
+        splashSpark.setBackground(spark);
+        final int sparkW = dp(70);
+        lineBox.addView(splashSpark, new FrameLayout.LayoutParams(sparkW, dp(3)));
+
+        LinearLayout.LayoutParams lpBar = new LinearLayout.LayoutParams(dp(150), dp(3));
+        lpBar.topMargin = dp(28);
+        box.addView(lineBox, lpBar);
+
+        lineBox.post(() -> {
+            int w = lineBox.getWidth();
+            if (w <= 0) w = dp(150);
+            splashSpark.setTranslationX(-sparkW);
+            android.animation.ValueAnimator anim = android.animation.ValueAnimator.ofFloat(-sparkW, w);
+            anim.setDuration(1500);
+            anim.setInterpolator(new android.view.animation.LinearInterpolator());
+            anim.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            anim.addUpdateListener(a -> splashSpark.setTranslationX((float) a.getAnimatedValue()));
+            anim.start();
+            splashAnim = anim;
+        });
+        splashStage = new TextView(this);
+        splashStage.setText("正在准备…");
+        splashStage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        splashStage.setTextColor(Color.parseColor("#A08D80"));
+        splashStage.setGravity(android.view.Gravity.CENTER);
+        splashStage.setPadding(dp(32), dp(14), dp(32), 0);
+        splashStage.setMinHeight(dp(38));
+        splashStage.setGravity(android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+        box.addView(splashStage);
+        TextView hint = new TextView(this);
+        hint.setText("全部在本机运行 · 数据不离开手机");
+        hint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        hint.setTextColor(Color.parseColor("#6B5B51"));
+        hint.setGravity(android.view.Gravity.CENTER);
+        LinearLayout.LayoutParams lpHint = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHint.topMargin = dp(10);
+        box.addView(hint, lpHint);
+
+        FrameLayout.LayoutParams lpBox = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpBox.gravity = android.view.Gravity.CENTER;
+        outer.addView(box, lpBox);
+
+        // 底部：左版本号，右「设置」
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        bottom.setPadding(dp(20), 0, dp(20), dp(8));
+
+        TextView verLabel = new TextView(this);
+        verLabel.setText(versionText());
+        verLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10);
+        verLabel.setTextColor(Color.parseColor("#5A4B42"));
+        bottom.addView(verLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView settingsBtn = new TextView(this);
+        settingsBtn.setText("设置");
+        settingsBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        settingsBtn.setTextColor(Color.parseColor("#F2A6BE"));
+        settingsBtn.setPadding(dp(14), dp(10), dp(6), dp(10));
+        settingsBtn.setOnClickListener(v -> showSettings());
+        bottom.addView(settingsBtn);
+
+        FrameLayout.LayoutParams lpBottom = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpBottom.gravity = android.view.Gravity.BOTTOM;
+        lpBottom.bottomMargin = dp(18);
+        outer.addView(bottom, lpBottom);
+        return outer;
+    }
+    /** 页面出来以后淡出启动页，并把原来的状态条放回来。 */
+    private void dismissSplash() {
+        if (splashDismissed) return;
+        splashDismissed = true;
+        final View sv = splashView;
+        if (splashAnim != null) {
+            try { splashAnim.cancel(); } catch (Exception ignored) { }
+            splashAnim = null;
+        }
+        ui(() -> {
+            if (sv != null) {
+                sv.animate().alpha(0f).setDuration(340).withEndAction(() -> sv.setVisibility(View.GONE)).start();
+            }
+            if (logBox != null) logBox.setVisibility(View.GONE);
+            if (menuBtn != null) menuBtn.setVisibility(View.VISIBLE);
+        });
+    }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        appForeground = true;
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        appForeground = false;   // 退到后台：允许系统悬浮条接管提示
+    }
+
+    /** 返回键：能回退就回退，否则退出（侧栏用它右上角那个按钮开关）。 */
+    @Override
+    public void onBackPressed() {
+        if (overlayHost != null && overlayHost.getVisibility() == View.VISIBLE) {
+            closeOverlay();
+            return;
+        }
+        if (!splashDismissed) return;
+        if (web != null && web.canGoBack()) { web.goBack(); return; }
+        super.onBackPressed();
+    }
+}
