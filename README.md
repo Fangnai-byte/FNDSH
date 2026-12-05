@@ -6,10 +6,6 @@
 
 在 Android 手机上本地跑 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的外壳
 
-## 包名
-
-`com.fndsh.app` · 和早期的 `com.dsh.app` 是两个应用，数据不互通，换包用「导出备份 / 导入备份」搬
-
 ## 安装
 
 - Android 10 以上（`minSdk 30`），arm64
