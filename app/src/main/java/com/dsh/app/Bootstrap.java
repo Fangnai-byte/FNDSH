@@ -485,6 +485,20 @@ public final class Bootstrap {
      *    workspace-write 沙箱后端永远不可用，不钉这个每个新会话都拒绝执行命令。
      * 已存在的内容按段落补缺，覆盖安装也能补齐。
      */
+    /** 把 assets/magic.mgc 铺到 <root>/root/magic.mgc（file 命令需要）。 */
+    static void ensureMagicDb(Context ctx, File root) {
+        File dst = new File(root, "root/magic.mgc");
+        if (dst.isFile() && dst.length() > 100000) return;
+        try (java.io.InputStream in = ctx.getAssets().open("magic.mgc");
+             java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 15];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        } catch (Exception e) {
+            Log.w(TAG, "magic.mgc 写入失败 " + e);
+        }
+    }
+
     /** 解出 python 标准库到 <root>/root/py314（资产 py314.tar.gz）。 */
     static void ensurePythonStdlib(Context ctx, File root) {
         File marker = new File(ctx.getFilesDir(), ".py314-v3");

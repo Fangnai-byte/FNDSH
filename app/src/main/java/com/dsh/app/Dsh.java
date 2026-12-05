@@ -179,6 +179,9 @@ public final class Dsh {
                 {"bash", nativeDir + "/libbash.so"},      // bionic bash，位于可执行目录
                 {"node", nativeDir + "/libnode.so"},      // bionic node，同上
                 {"sh", "/system/bin/sh"},                 // toybox sh
+                {"jq", nativeDir + "/libcmd-jq.so"},
+                {"make", nativeDir + "/libcmd-make.so"},
+                {"file", nativeDir + "/libcmd-file.so"},
                 {"python3", nativeDir + "/libpythonbin.so"},
                 {"python", nativeDir + "/libpythonbin.so"},
                 {"rg", nativeDir + "/librg.so"},          // bionic ripgrep
@@ -616,6 +619,7 @@ public final class Dsh {
                 + (use3 ? "/libprootloader3.so" : (use2 ? "/libprootloader2.so" : "/libprootloader.so")));
         env.put("PROOT_L2S_DIR", new File(root, ".l2s").getAbsolutePath());
         if (bareMode(ctx) || bareMuslMode(ctx)) {
+            Bootstrap.ensureMagicDb(ctx, root);
             Bootstrap.ensurePythonStdlib(ctx, root);
             ensureBashEnv(root, ctx.getApplicationInfo().nativeLibraryDir);
             ensureGitJs(ctx, root);
@@ -643,6 +647,8 @@ public final class Dsh {
                 env.put("BASH_ENV", bashInit.getAbsolutePath());
                 env.put("DSHAPP_INIT", bashInit.getAbsolutePath());   // dsh 的 bash 工具会 source 它
             }
+            java.io.File magicDb = new java.io.File(r, "root/magic.mgc");
+            if (magicDb.isFile()) env.put("MAGIC", magicDb.getAbsolutePath());
             java.io.File pyHome = new java.io.File(r, "root/py314");
             if (pyHome.isDirectory()) {
                 env.put("PYTHONHOME", pyHome.getAbsolutePath());
