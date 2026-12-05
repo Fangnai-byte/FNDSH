@@ -14,6 +14,27 @@ dsh 的 node 进程就跑在手机里，不经过中转服务器，会话数据�
 - 从 Releases 下 `FNDSH-x.y.z-debug.apk`
 - 首次启动要解包运行时，两三分钟，这段时间别切走
 
+## 装完能干什么
+
+装上就是一个完整的本地开发环境，agent 可以在手机上：
+
+- 跑 node 脚本、npm 装依赖、跑 `npm run`
+- 跑 python 脚本（含 sqlite3、ssl）
+- `git clone` / `commit` / `push`（远程走纯 JS 实现）
+- 用 `jq` 处理 JSON、`make` 跑构建、`file` 看文件类型
+- 用 `rg` 全文搜索、`curl` 请求接口
+
+试一下（发给 agent，或者进终端自己跑）：
+
+```sh
+node -e "console.log(2+2)"
+python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+jq --version
+git clone https://github.com/octocat/Hello-World demo
+```
+
+限制只有一条：Ubuntu 自带的那些 glibc 程序跑不了，已经逐个换成 Android 原生版本
+
 ### 权限
 
 | 权限 | 用途 | 能不能拒 |
