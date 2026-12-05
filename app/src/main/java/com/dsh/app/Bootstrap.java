@@ -46,6 +46,15 @@ public final class Bootstrap {
         File linux = root.getParentFile();
         if (!linux.isDirectory() && !linux.mkdirs()) throw new IOException("无法创建 linux 目录");
 
+        // 全都解过了就直接返回，省掉每次冷启动的逐项 exists 检查
+        if (marker(ctx, ".rootfs-ok").isFile()
+                && marker(ctx, ".runtime-ok-v3").isFile()
+                && marker(ctx, ".py314-v3").isFile()
+                && new File(root, "usr/local/lib/node_modules").isDirectory()) {
+            Log.i(TAG, "运行时已就绪，跳过解包检查");
+            return;
+        }
+
         if (!marker(ctx, ".rootfs-ok").isFile()) {
             status.onStage("首次启动：解压 Ubuntu 基础环境（约 600 MB，需要一两分钟）");
             long started = System.currentTimeMillis();
@@ -204,7 +213,6 @@ public final class Bootstrap {
             extract(ctx, "dsh-runtime.bin", root, status);
             extractOptional(ctx, "pnpm-runtime.bin", root, status);
             extractOptional(ctx, "python-support.bin", root, status);
-            extractOptional(ctx, "glibc-python.bin", root, status);
             extractOptional(ctx, "ubuntu-tools.bin", root, status);
             write(marker(ctx, ".runtime-ok-v3"), "v1");
         }
@@ -500,6 +508,68 @@ public final class Bootstrap {
     }
 
     /** 解出 python 标准库到 <root>/root/py314（资产 py314.tar.gz）。 */
+    /** 让配色插件读运行时 palette：在 overrideTokens 对象末尾塞一层 spread。 */
+    /**
+     * 把主题里所有 url(...) 形式的壁纸引用整段换回原始路径。
+     * 之前试过加 ?v= 时间戳，破坏过这段 CSS，这里做的是修复：找到 url( 到配对的 )，
+     * 整段替换成 url('/deepspace-bg/wallpaper-v2.jpg')。
+     */
+    static void ensureWallpaperBust(File root) {
+        File f = new File(root,
+                "root/.dsh/profiles/web/node_modules/dsh-deepspace-theme/bundle/client.js");
+        if (!f.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            String fixed = fixWallpaperUrls(cur);
+            if (!fixed.equals(cur)) {
+                java.nio.file.Files.write(f.toPath(), fixed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                Log.i(TAG, "壁纸 url(...) 已修复");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "壁纸 URL 修复失败 " + e);
+        }
+    }
+
+    private static String fixWallpaperUrls(String src) {
+        String out = src;
+        // 1) 去掉我们曾经插进去的注释
+        out = out.replace("  /* FNDSH_WALL_BUST */", "");
+        out = out.replace(" /* FNDSH_WALL_BUST */", "");
+        // 2) 任何含 wallpaper-v2.jpg 的 url 片段，先统一成干净写法
+        java.util.regex.Pattern p = java.util.regex.Pattern.compile(
+                "url[^\\r\\n]{0,120}?wallpaper-v2\\.jpg[^\\r\\n]{0,120}?\\)\\s*\\)?");
+        out = p.matcher(out).replaceAll(
+                java.util.regex.Matcher.quoteReplacement("url('/deepspace-bg/wallpaper-v2.jpg')"));
+        // 3) 收掉多余右括号（在 !important 前连着的 ))
+        out = out.replace("wallpaper-v2.jpg') )", "wallpaper-v2.jpg')");
+        return out;
+    }
+
+    static void ensurePaletteDynamic(File root) {
+        File f = new File(root,
+                "root/.dsh/profiles/web/node_modules/dshapp-palette/bundle/client.js");
+        if (!f.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (cur.contains("FNDSH_DYNAMIC_PALETTE")) return;
+            int brand = cur.indexOf("--dsw-alias-brand-text");
+            if (brand < 0) { Log.w(TAG, "配色插件结构变了，跳过动态补丁"); return; }
+            int close = cur.indexOf("});", brand);
+            if (close < 0) return;
+            String inject = (char) 10 + "        // FNDSH_DYNAMIC_PALETTE：运行时取色覆盖" + (char) 10
+                    + "        ...((typeof window!=='undefined' && window.__fndshPalette && window.__fndshPalette.tokens) || {}),"
+                    + (char) 10;
+            java.nio.file.Files.write(f.toPath(),
+                    (cur.substring(0, close) + inject + cur.substring(close))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i(TAG, "配色插件已接动态调色板");
+        } catch (Exception e) {
+            Log.w(TAG, "配色插件补丁失败 " + e);
+        }
+    }
+
     static void ensurePythonStdlib(Context ctx, File root) {
         File marker = new File(ctx.getFilesDir(), ".py314-v3");
         File dst = new File(root, "root/py314");

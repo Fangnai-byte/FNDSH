@@ -38,7 +38,7 @@ final class InjectedCss {
             [class*="_card"]:not([class*="_markdown"] *),
             [class*="_chip"]:not([class*="_markdown"] *),
             [class*="_file"]:not([class*="_markdown"] *) {
-              background: rgba(44, 30, 23, 0.94) !important;
+              background: var(--fndsh-card2, rgba(44, 30, 23, 0.94)) !important;
               background-image: none !important;
               border-color: transparent !important;
             }
@@ -109,13 +109,13 @@ final class InjectedCss {
             /* ---- 抽屉 / 侧栏 ---- */
             .dshapp-glass {
               /* 默认给足不透明度：WebView 不支持 backdrop-filter 时也不会透到看不清 */
-              background-color: rgba(18, 14, 24, 0.94) !important;
+              background-color: var(--fndsh-card, rgba(18, 14, 24, 0.94)) !important;
               border-right: 1px solid rgba(232, 138, 168, 0.14) !important;
               box-shadow: 0 0 40px rgba(0, 0, 0, 0.35) !important;
             }
             @supports ((-webkit-backdrop-filter: blur(2px)) or (backdrop-filter: blur(2px))) {
               .dshapp-glass {
-                background-color: rgba(48, 32, 24, 0.62) !important;
+                background-color: var(--fndsh-card2, rgba(48, 32, 24, 0.62)) !important;
                 -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
                 backdrop-filter: blur(22px) saturate(160%) !important;
               }
@@ -125,24 +125,24 @@ final class InjectedCss {
                - 右侧面板（_panel / _overlayLayer）在手机上其实是整屏容器 →
                  给它「模糊 + 压暗」的玻璃底，卡片浮在上面（这就是手机端的侧栏观感） */
             .dshapp-glass, [class*="_sidebarCol"] {
-              background-color: rgba(44, 29, 22, 0.90) !important;
+              background-color: var(--fndsh-card2, rgba(44, 29, 22, 0.90)) !important;
               border-right: 1px solid rgba(232, 138, 168, 0.10) !important;
               box-shadow: 0 0 40px rgba(0, 0, 0, 0.35) !important;
             }
             @supports (backdrop-filter: blur(2px)) {
               .dshapp-glass, [class*="_sidebarCol"] {
-                background-color: rgba(48, 32, 24, 0.58) !important;
+                background-color: var(--fndsh-card2, rgba(48, 32, 24, 0.58)) !important;
                 backdrop-filter: blur(22px) saturate(160%) !important;
               }
             }
             /* 注意：不能给 [class*="_panel"] 加背景/模糊 —— 主内容区也命中这个后缀，
                会把整个聊天页压黑。右侧面板只做很轻的一层压暗（保留壁纸可见）。 */
             /* 右侧弹层背后的一层毛玻璃（由 JS 精确打标，绝不命主页） */
-            .dshapp-dim { background-color: rgba(24, 16, 12, 0.42) !important; }
+            .dshapp-dim { background-color: var(--fndsh-veil, rgba(24, 16, 12, 0.42)) !important; }
             /* 右侧面板（工作区文件/新建终端/更多工具）：容器 _guide 背景是全透明，
                这里铺一层毛玻璃，卡片本身保持清晰。实际框号为 geFEbW_guide。 */
             [class*="_guide"] {
-              background-color: rgba(36, 24, 19, 0.42) !important;
+              background-color: var(--fndsh-veil, rgba(36, 24, 19, 0.42)) !important;
               backdrop-filter: blur(20px) saturate(150%) !important;
               -webkit-backdrop-filter: blur(20px) saturate(150%) !important;
             }
@@ -161,7 +161,7 @@ final class InjectedCss {
             [class*="P3OORG_tabBody"],
             [class*="geFEbW_guide"],
             [class*="geFEbW_panel"] {
-              background: rgba(28, 20, 15, 0.94) !important;
+              background: var(--fndsh-panel, rgba(28, 20, 15, 0.94)) !important;
             }
 
             /* ---- 允许长按选中/复制正文（整棵子树都放开） ---- */
@@ -219,6 +219,8 @@ final class InjectedCss {
                 // 只看结构，不看高度：一条消息 = 一个 _flowItem 块
                 .append("if(el.parentElement&&el.parentElement.closest&&el.parentElement.closest('.dshapp-msg'))return;")   // 嵌套的跳过，避免叠多层
                 .append("if(el.offsetHeight<2){skipped++;return;}")
+                .append("if(!el.innerText||!el.innerText.trim()){skipped++;return;}")
+                .append("if(el.offsetHeight>window.innerHeight*1.1){skipped++;return;}")
                 .append("if(el.querySelector('[class*=\"_userRow\"]')){skipped++;return;}")   // 用户消息不要玻璃                                                            // 只排除真正隐藏的
 
                 .append("el.classList.add('dshapp-msg');}")

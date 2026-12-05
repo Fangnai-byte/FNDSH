@@ -27,6 +27,8 @@ import java.util.Map;
  * 返回体是纯文本，插件只认 OK / NO_PERMISSION / DISABLED / SKIP_REASONING。
  */
 public final class BridgeServer {
+    /** 壁纸所在目录（App files 目录）。 */
+    static java.io.File wallpaperDir;
     private static final String TAG = "DSHApp";
     static final int PORT = 3090;
 
@@ -101,6 +103,25 @@ public final class BridgeServer {
         int q = target.indexOf('?');
         String path = q < 0 ? target : target.substring(0, q);
         Map<String, String> query = q < 0 ? new LinkedHashMap<>() : parseQuery(target.substring(q + 1));
+
+        // 壁纸走单独路由：CSS 里 url(...) 带不了自定义头，只能靠回环地址 + 随机名
+        if ("/app/wallpaper.jpg".equals(path)) {
+            java.io.File wp = new java.io.File(wallpaperDir, "wallpaper.jpg");
+            if (!wp.isFile()) {
+                socket.getOutputStream().write(("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            byte[] img = java.nio.file.Files.readAllBytes(wp.toPath());
+            String head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Content-Length: " + img.length + "\r\nConnection: close\r\n\r\n";
+            OutputStream o = socket.getOutputStream();
+            o.write(head.getBytes(StandardCharsets.UTF_8));
+            o.write(img);
+            o.flush();
+            return;
+        }
 
         String body;
         int status = 200;

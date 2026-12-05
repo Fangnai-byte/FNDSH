@@ -297,7 +297,10 @@ public class MainActivity extends Activity {
         configureWeb();
         setExpanded(false);   // 默认只留一条状态栏，需要时点开看日志
 
+        applyPaletteFromDebugImage();
+        BridgeServer.wallpaperDir = getFilesDir();
         overlayWindow = new OverlayWindow(this);
+        overlayWindow.setOnStop(() -> cancelCurrentTurn());
         startBridge();
         requestOverlayPermissionOnce();
         showLastCrash();
@@ -365,8 +368,14 @@ public class MainActivity extends Activity {
                     return "OK";
                 }
                 appendLog("[overlay] 收到 " + kind + " " + (text == null ? 0 : text.length()) + " 字");
-                boolean shown = overlayWindow.show(session, overlayLabel(kind, text));
-                if ("done".equals(kind)) overlayOwner = "";
+                boolean shown;
+                if ("done".equals(kind)) {
+                    overlayWindow.showDone(session);
+                    overlayOwner = "";
+                    shown = true;
+                } else {
+                    shown = overlayWindow.show(session, overlayLabel(kind, text));
+                }
                 return shown ? "OK" : "NO_PERMISSION";
             }
 
@@ -520,6 +529,366 @@ public class MainActivity extends Activity {
     }
 
     /** 设置面板。 */
+    /** 转义成 JS 字符串字面量（用 JSON 的规则，够用）。 */
+    private static String jsStr(String v) {
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : v.toCharArray()) {
+            if (c == '"' || c == '\\') b.append('\\').append(c);
+            else if (c == 10) b.append("\\n");
+            else b.append(c);
+        }
+        return b.append('"').toString();
+    }
+
+    /** 把当前 palette 变成一段注入脚本：先喂给配色插件，再用内联 !important 兜底。 */
+    private String paletteJs() {
+        Palette pal = Palette.load(getFilesDir());
+        if (pal == null) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append(";(function(){try{");
+        sb.append("var pair=function(v){return {light:v,dark:v};};");
+        sb.append("var T={")
+          .append("'--dsw-alias-bg-layer-1':pair('").append(pal.cssBg1()).append("'),")
+          .append("'--dsw-alias-bg-layer-2':pair('").append(pal.cssBg2()).append("'),")
+          .append("'--dsw-alias-bg-layer-3':pair('").append(pal.cssBg3()).append("'),")
+          .append("'--dsw-alias-bg-l1':pair('").append(pal.cssBg1()).append("'),")
+          .append("'--dsw-alias-bg-l2':pair('").append(pal.cssBg2()).append("'),")
+          .append("'--dsw-alias-bg-l3':pair('").append(pal.cssBg3()).append("'),")
+          .append("'--dsw-alias-bg-overlay':pair('").append(pal.cssBgBg()).append("'),")
+          .append("'--changes-fill':pair('").append(pal.cssBg1()).append("'),")
+          .append("'--changes-hover':pair('").append(pal.cssBg2()).append("'),")
+          .append("'--dsw-menu-surface-fill':pair('").append(pal.cssBg2()).append("'),")
+          .append("'--dsw-alias-brand-primary':pair('").append(pal.cssAccent()).append("'),")
+          .append("'--dsw-alias-brand-text':pair('").append(pal.cssAccentSoft()).append("'),")
+          .append("'--dsw-alias-text-1':pair('").append(pal.cssText()).append("'),")
+          .append("'--dsw-static-neutral-00':pair('").append(pal.cssNeutral00()).append("'),")
+          .append("'--dsw-static-neutral-50':pair('").append(pal.cssBg1()).append("'),")
+          .append("'--dsw-static-neutral-100':pair('").append(pal.cssBg2()).append("'),")
+          .append("};");
+        sb.append("window.__fndshPalette={tokens:T};");
+        sb.append("var V={")
+          .append("'--fndsh-card':'").append(pal.cssCard()).append("',")
+          .append("'--fndsh-card2':'").append(pal.cssCard2()).append("',")
+          .append("'--fndsh-panel':'").append(pal.cssPanel()).append("',")
+          .append("'--fndsh-veil':'").append(pal.cssVeil()).append("',")
+          .append("'--fndsh-accent':'").append(pal.cssAccent()).append("'};");
+        sb.append("window.__fndshVars=V;");
+        sb.append("var flat={};for(var k in T){flat[k]=T[k].dark;}");
+        sb.append("var ALL={};for(var k in flat)ALL[k]=flat[k];for(var k in V)ALL[k]=V[k];");
+        // 侧栏/输入栏：直接写元素的内联背景（比样式表里的 !important 更硬）
+        // 一份字面色的覆盖样式：不走 CSS 变量，避免被 dsh 重绘内联样式冲掉
+        String css = ""
+                + ".dshapp-msg{background-color:" + pal.cssCardSoft() + " !important;border-radius:14px !important;}"
+                + "[class*=\"sidebarCol\"]{background-color:" + pal.cssCard2() + " !important;}"
+                + "[class*=\"k-1LKG_root\"],[class*=\"P3OORG_tabBody\"]{background-color:" + pal.cssBg2() + " !important;}"
+                + ".dshapp-msg p,.dshapp-msg li,.dshapp-msg span,.dshapp-msg td{color:" + pal.cssBodyText() + " !important;}"
+                + ".dshapp-msg a{color:" + pal.cssAccent() + " !important;}"
+                + ".dshapp-msg :not(a):not(a *){color:rgba(242,238,231,0.96) !important;}"
+                + ".dshapp-msg pre,.dshapp-msg code{background-color:rgba(0,0,0,0.45) !important;}"
+                + ".dshapp-msg svg{color:inherit !important;}";
+        sb.append("var PCSS=").append(jsStr(css)).append(";");
+        sb.append("var pst=document.getElementById('fndsh-pal')||(function(){var s=document.createElement('style');s.id='fndsh-pal';")
+          .append("(document.head||document.documentElement).appendChild(s);return s;})();");
+        sb.append("pst.textContent=PCSS;");
+        sb.append("function hoistPal(){try{var h=document.head||document.documentElement;if(h&&h.lastElementChild!==pst)h.appendChild(pst);}catch(e){}}");
+        sb.append("hoistPal();setTimeout(hoistPal,900);setInterval(hoistPal,2500);");
+        sb.append("var SIDE='").append(pal.cssCard2()).append("',SIDE2='").append(pal.cssCard()).append("';");
+        sb.append("function paintSide(){try{var a=document.querySelectorAll('[class*=\"sidebarCol\"]');")
+          .append("for(var i=0;i<a.length;i++){a[i].style.setProperty('background-color',i%2?SIDE2:SIDE,'important');}")
+          .append("}catch(e){}}");
+        sb.append("function paint(){var els=[document.documentElement,document.body];")
+          .append("for(var e=0;e<els.length;e++){var el=els[e];if(!el||!el.style)continue;")
+          .append("for(var k in ALL){el.style.setProperty(k,ALL[k],'important');}}")
+          .append("}");
+        // 把还剩的暖色表面（侧栏、输入栏等）按取色结果重刷：只动背景色，不动图片和文字
+        sb.append("var BG1='").append(pal.cssBg1()).append("',BG2='").append(pal.cssBg2()).append("';");
+        sb.append("function warmTo(){try{var n=0;var all=document.querySelectorAll('div,section,aside,nav,header,footer');")
+          .append("for(var i=0;i<all.length&&i<2500;i++){var e=all[i];var cs=getComputedStyle(e);")
+          .append("var bg=cs.backgroundColor;if(!bg||bg.indexOf('rgb')<0)continue;")
+          .append("var m=bg.match(/[\\d.]+/g);if(!m||m.length<3)continue;")
+          .append("var r=+m[0],g=+m[1],b=+m[2],a=m.length>3?+m[3]:1;if(a<0.25)continue;")
+          .append("if(cs.backgroundImage&&cs.backgroundImage!=='none')continue;")
+          .append("if(!(r>b+6&&r>g+3))continue;")               // 暖色：红明显高于蓝
+          .append("var max=Math.max(r,g,b);if(max<24||max>150)continue;")   // 太黑太亮都不算暖表面
+          .append("e.style.setProperty('background-color',BG1,'important');n++;}")
+          .append("return n;}catch(e){return 0;}}");
+        sb.append("warmTo();setTimeout(warmTo,1200);setTimeout(warmTo,2600);setInterval(warmTo,4000);");
+        sb.append("paint();paintSide();setTimeout(paint,800);setTimeout(paintSide,800);setTimeout(paint,2200);setTimeout(paintSide,2200);setInterval(paint,3000);setInterval(paintSide,3000);");
+        sb.append("}catch(e){console.error('dshapp-pal',e);}})();");
+        return sb.toString();
+    }
+
+    private static final int REQ_PICK_IMAGE = 0x51;
+
+    /** 把选中的图缩到最长边 1600，存成壁纸。 */
+    /**
+     * 点灵动岛时取消当前这一轮生成。
+     * 走 WebView 内部发请求：dsh 的 API 认同源 cookie，Java 侧裸 POST 只会 401。
+     */
+    private void cancelCurrentTurn() {
+        final String shortId = overlayOwner == null ? "" : overlayOwner;
+        if (web == null) return;
+        new Thread(() -> {
+            String js;
+            try (java.io.InputStream in = getAssets().open("cancel-turn.js")) {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                js = bos.toString("UTF-8");
+            } catch (Exception e) {
+                appendLog("[cancel] 读取脚本失败 " + e);
+                return;
+            }
+            final String script = "window.__fndshCancelId='" + shortId + "';" + js;
+            runOnUiThread(() -> web.evaluateJavascript(script, null));
+            appendLog("[cancel] 开始取消 shortId=" + shortId);
+        }).start();
+    }
+
+    /** 生成完成推一条系统通知，点开回到 App。 */
+    private void notifyDone(String session) {
+        try {
+            android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+            if (nm == null) return;
+            String ch = "fndsh-done";
+            if (android.os.Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(ch) == null) {
+                android.app.NotificationChannel c = new android.app.NotificationChannel(
+                        ch, "生成完成", android.app.NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(c);
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            android.content.Intent it = new android.content.Intent(this, MainActivity.class);
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    this, 0, it, android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+            String title = (session == null || session.isEmpty()) ? "回复好了" : "回复好了 · " + session;
+            android.app.Notification n = new android.app.Notification.Builder(this, ch)
+                    .setSmallIcon(android.R.drawable.stat_notify_chat)
+                    .setContentTitle(title)
+                    .setContentText("点开看内容")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build();
+            nm.notify(1001, n);
+        } catch (Exception e) {
+            appendLog("[notify] 发通知失败 " + e);
+        }
+    }
+
+    /** 把当前壁纸存一份到 files/wallpapers/，只留最近 5 张。 */
+    private void archiveCurrentWallpaper(java.io.File themed) {
+        if (themed == null || !themed.isFile()) return;
+        try {
+            java.io.File dir = new java.io.File(getFilesDir(), "wallpapers");
+            if (!dir.isDirectory() && !dir.mkdirs()) return;
+            java.io.File dst = new java.io.File(dir,
+                    "wallpaper-" + System.currentTimeMillis() + ".jpg");
+            try (java.io.FileInputStream in = new java.io.FileInputStream(themed);
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[1 << 15];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            java.io.File[] all = dir.listFiles();
+            if (all != null && all.length > 5) {
+                java.util.Arrays.sort(all, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                for (int i = 0; i < all.length - 5; i++) all[i].delete();
+            }
+        } catch (Exception e) {
+            appendLog("[palette] 壁纸存档失败 " + e);
+        }
+    }
+
+    /** 换回上一张壁纸（历史里最新的一份）。 */
+    private void restorePreviousWallpaper() {
+        java.io.File dir = new java.io.File(getFilesDir(), "wallpapers");
+        java.io.File[] all = dir.listFiles();
+        if (all == null || all.length == 0) { toast("还没有历史壁纸"); return; }
+        java.util.Arrays.sort(all, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        java.io.File themed = themeWallpaperFile();
+        if (themed == null) { toast("找不到主题壁纸文件"); return; }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(all[0]);
+             java.io.FileOutputStream out = new java.io.FileOutputStream(themed)) {
+            byte[] buf = new byte[1 << 15];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        } catch (Exception e) {
+            toast("恢复失败：" + e);
+            return;
+        }
+        all[0].delete();
+        toast("已换回上一张壁纸");
+        if (web != null) { web.clearCache(true); web.reload(); }
+    }
+
+    /** 主题壁纸的真实路径（rootfs 里插件自带的 assets）。 */
+    private java.io.File themeWallpaperFile() {
+        java.io.File f = new java.io.File(getFilesDir(),
+                "linux/ubuntu/root/.dsh/profiles/web/node_modules/dsh-deepspace-theme/assets/wallpaper-v2.jpg");
+        return f.getParentFile() != null && f.getParentFile().isDirectory() ? f : null;
+    }
+
+    private static byte[] jpegBytes(android.graphics.Bitmap bmp) {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, bos);
+        return bos.toByteArray();
+    }
+
+    private void saveWallpaper(android.graphics.Bitmap src) {
+        try {
+            int w = src.getWidth(), h = src.getHeight();
+            float scale = Math.min(1f, 1600f / Math.max(w, h));
+            android.graphics.Bitmap out = scale < 1f
+                    ? android.graphics.Bitmap.createScaledBitmap(src, Math.round(w * scale), Math.round(h * scale), true)
+                    : src;
+            byte[] jpeg = jpegBytes(out);
+            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                    new java.io.File(getFilesDir(), "wallpaper.jpg"))) {
+                fo.write(jpeg);
+            }
+            // 直接替换主题自己的壁纸文件，页面按原路径加载，不用额外 CSS
+            java.io.File themed = themeWallpaperFile();
+            archiveCurrentWallpaper(themed);
+            if (themed != null) {
+                java.io.File backup = new java.io.File(getFilesDir(), "wallpaper-orig.jpg");
+                if (!backup.isFile() && themed.isFile()) {
+                    try (java.io.FileInputStream in = new java.io.FileInputStream(themed);
+                         java.io.FileOutputStream outB = new java.io.FileOutputStream(backup)) {
+                        byte[] buf = new byte[1 << 15];
+                        int n;
+                        while ((n = in.read(buf)) > 0) outB.write(buf, 0, n);
+                    }
+                }
+                try (java.io.FileOutputStream fo = new java.io.FileOutputStream(themed)) {
+                    fo.write(jpeg);
+                }
+                appendLog("[palette] 壁纸已替换 " + themed.getAbsolutePath());
+            }
+        } catch (Exception e) {
+            appendLog("[palette] 壁纸保存失败 " + e);
+        }
+    }
+
+    /** 调试用：files/palette-test.jpg 存在时直接取色（方便 adb 验证，不影响正常流程）。 */
+    private void applyPaletteFromDebugImage() {
+        java.io.File src = new java.io.File(getFilesDir(), "palette-test.jpg");
+        if (!src.isFile()) return;
+        try {
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(src.getAbsolutePath());
+            if (bmp == null) return;
+            Palette pal = Palette.fromBitmap(bmp);
+            pal.save(getFilesDir());
+            saveWallpaper(bmp);
+            appendLog("[palette] 调试取色 bg1=" + String.format("%08x", pal.bg1)
+                    + " accent=" + String.format("%08x", pal.accent));
+            src.renameTo(new java.io.File(getFilesDir(), "palette-test.done.jpg"));
+        } catch (Exception e) {
+            appendLog("[palette] 调试取色失败 " + e);
+        }
+    }
+
+    private void pickImageForPalette() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            startActivityForResult(intent, REQ_PICK_IMAGE);
+        } catch (Exception e) {
+            toast("打不开相册：" + e);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_IMAGE || resultCode != RESULT_OK || data == null) return;
+        try {
+            android.graphics.Bitmap bmp = decodeScaled(data.getData(), 2400);
+            if (bmp == null) { toast("读不出这张图"); return; }
+            confirmWallpaper(bmp);
+        } catch (Exception e) {
+            toast("取色失败：" + e);
+        }
+    }
+
+    /** 选完图先给一个可裁切的选框，确认了才换壁纸。 */
+    /** 按最长边采样解码，超大图先缩下来。 */
+    private android.graphics.Bitmap decodeScaled(android.net.Uri uri, int maxSide) {
+        try {
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                android.graphics.BitmapFactory.decodeStream(in, null, o);
+            }
+            int sample = 1;
+            while (Math.max(o.outWidth, o.outHeight) / sample > maxSide) sample *= 2;
+            android.graphics.BitmapFactory.Options o2 = new android.graphics.BitmapFactory.Options();
+            o2.inSampleSize = sample;
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                return android.graphics.BitmapFactory.decodeStream(in, null, o2);
+            }
+        } catch (Exception e) {
+            appendLog("[palette] 解码失败 " + e);
+            return null;
+        }
+    }
+
+    private void confirmWallpaper(android.graphics.Bitmap bmp) {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float aspect = dm.widthPixels / (float) dm.heightPixels;   // 跟着设备屏幕比例
+        CropView cropView = new CropView(this, bmp, aspect);
+        // 预览框本身也按屏幕比例，平板和手机都合适
+        int screenW = dm.widthPixels, screenH = dm.heightPixels;
+        int w = (int) (screenW * 0.86f);
+        int h = (int) (w / aspect);
+        int cap = (int) (screenH * 0.62f);
+        if (h > cap) { h = cap; w = (int) (h * aspect); }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
+        lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        lp.setMargins(0, dp(10), 0, 0);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(cropView, lp);
+
+        TextView tip = new TextView(this);
+        tip.setText("方框比例跟屏幕一致，拖动挪位置，四角等比缩放");
+        tip.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+        tip.setTextColor(Color.parseColor("#B5A79D"));
+        tip.setPadding(dp(4), dp(8), dp(4), dp(2));
+        box.addView(tip);
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("选好要保留的部分")
+                .setView(box)
+                .setPositiveButton("就用这块", (d, wv) -> applyWallpaper(cropView.crop()))
+                .setNegativeButton("重选", (d, wv) -> pickImageForPalette())
+                .show();
+    }
+
+    private void applyWallpaper(android.graphics.Bitmap bmp) {
+        try {
+            Palette pal = Palette.fromBitmap(bmp);
+            pal.save(getFilesDir());
+            saveWallpaper(bmp);
+            appendLog("[palette] 取色完成 bg1=" + String.format("%08x", pal.bg1)
+                    + " accent=" + String.format("%08x", pal.accent));
+            toast("壁纸和配色已更新，正在刷新");
+            if (web != null) {
+                web.clearCache(true);
+                web.reload();
+            }
+            closeOverlay();
+        } catch (Exception e) {
+            toast("取色失败：" + e);
+        }
+    }
+
     private void showSettings() {
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -533,6 +902,11 @@ public class MainActivity extends Activity {
 
         list.addView(settingsRow("测试悬浮条", "发一条测试消息，看是否显示", "#B5A79D",
                 v -> testOverlay()));
+        Palette cur = Palette.load(getFilesDir());
+        list.addView(settingsRow("更换壁纸",
+                cur == null ? "选一张照片当背景，配色也跟着变" : "已换过，再选一张可替换",
+                cur == null ? "#B5A79D" : "#8FCB9B",
+                v -> pickImageForPalette()));
         list.addView(settingsRow("局域网地址", "让电脑或平板访问这台手机上的 dsh", "#B5A79D",
                 v -> showLanAddress()));
         list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
@@ -605,17 +979,37 @@ public class MainActivity extends Activity {
         }
     }
     /** 面板外壳：顶部一条（返回 + 标题），下面是内容。 */
+    /** 面板渐变：有取色用取色，没有就用原来的暖色。 */
+    private int[] panelGradient() {
+        Palette pal = Palette.load(getFilesDir());
+        if (pal == null) {
+            return new int[]{Color.parseColor("#231710"), Color.parseColor("#150E0A"), Color.parseColor("#0E0906")};
+        }
+        return new int[]{lighten(pal.bg2, 1.25f), pal.bg1, lighten(pal.bg1, 0.75f)};
+    }
+
+    private int panelTopColor() {
+        Palette pal = Palette.load(getFilesDir());
+        return pal == null ? Color.parseColor("#24190F") : lighten(pal.bg2, 1.3f);
+    }
+
+    private static int lighten(int c, float f) {
+        return Color.rgb(Math.min(255, Math.round(Color.red(c) * f)),
+                Math.min(255, Math.round(Color.green(c) * f)),
+                Math.min(255, Math.round(Color.blue(c) * f)));
+    }
+
     private LinearLayout panelShell(String title, View content) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(
                 android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.parseColor("#231710"), Color.parseColor("#150E0A"), Color.parseColor("#0E0906")});
+                panelGradient());
         box.setBackground(g);
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(Color.parseColor("#24190F"));
+        bar.setBackgroundColor(panelTopColor());
         bar.setPadding(dp(10), dp(10), dp(14), dp(10));
         TextView back = new TextView(this);
         back.setText("\u2039 返回");
@@ -1253,7 +1647,7 @@ public class MainActivity extends Activity {
                 if (skipInject) {
                     appendLog("[inject] 已按 noinject 标记跳过注入");
                 } else {
-                    String js = InjectedCss.js(getFilesDir());
+                    String js = InjectedCss.js(getFilesDir()) + paletteJs();
                     try (FileOutputStream fo = new FileOutputStream(new java.io.File(getFilesDir(), "inject.js"))) {
                         fo.write(js.getBytes(StandardCharsets.UTF_8));
                     } catch (Exception ignored) {

@@ -391,15 +391,19 @@ public final class Dsh {
                 .append(" ").append(q).append("$@").append(q).append("; }").append(nl);
         b.append("  git() {").append(nl);
         b.append("    case ").append(q).append("$1").append(q).append(" in").append(nl);
-        b.append("      clone|pull|push|fetch) ").append(q).append("$DSHAPP_NODE").append(q).append(" ")
+        b.append("      clone|pull|push|fetch)").append(nl);
+        b.append("        if [ ! -d ").append(q).append("$HOME/.fndsh/node_modules/isomorphic-git").append(q)
+                .append(" ] && [ ! -f ").append(q).append("$HOME/.fndsh/.gitjs-fail").append(q).append(" ]; then").append(nl);
+        b.append("          echo ").append(q).append("[fndsh] 首次用 git 远程，正在装 isomorphic-git（约两分钟）…").append(q).append(" >&2").append(nl);
+        b.append("          npm install --prefix ").append(q).append("$HOME/.fndsh").append(q)
+                .append(" isomorphic-git --no-audit --no-fund >&2 || touch ").append(q)
+                .append("$HOME/.fndsh/.gitjs-fail").append(q).append(nl);
+        b.append("        fi").append(nl);
+        b.append("        ").append(q).append("$DSHAPP_NODE").append(q).append(" ")
                 .append(q).append(r).append("/root/git-js.mjs").append(q).append(" ").append(q).append("$@").append(q).append(" ;;").append(nl);
         b.append("      *) command git ").append(q).append("$@").append(q).append(" ;;").append(nl);
         b.append("    esac").append(nl);
         b.append("  }").append(nl);
-        b.append("  if [ ! -d ").append(q).append("$HOME/.fndsh/node_modules/isomorphic-git").append(q).append(" ]; then").append(nl);
-        b.append("    (npm install --prefix ").append(q).append("$HOME/.fndsh").append(q)
-                .append(" isomorphic-git --no-audit --no-fund >/dev/null 2>&1) || true").append(nl);
-        b.append("  fi").append(nl);
         b.append("fi").append(nl);
         b.append("# 根文件系统只读，/tmp 不存在；统一给一个可写临时目录").append(nl);
         b.append("export TMPDIR=$HOME/.fndsh/tmp").append(nl);
@@ -620,6 +624,8 @@ public final class Dsh {
         env.put("PROOT_L2S_DIR", new File(root, ".l2s").getAbsolutePath());
         if (bareMode(ctx) || bareMuslMode(ctx)) {
             Bootstrap.ensureMagicDb(ctx, root);
+            Bootstrap.ensureWallpaperBust(root);
+            Bootstrap.ensurePaletteDynamic(root);
             Bootstrap.ensurePythonStdlib(ctx, root);
             ensureBashEnv(root, ctx.getApplicationInfo().nativeLibraryDir);
             ensureGitJs(ctx, root);
