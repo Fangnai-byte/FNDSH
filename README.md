@@ -101,7 +101,7 @@ token 每次重启 dsh 都会变，换网后 IP 也会变 · 不想让别人连�
 
 ## 已知限制
 
-- **rootfs 里的 glibc 程序跑不了** · App 沙箱会直接杀掉（SIGSYS），所以 Ubuntu 自带的命令得逐个换成 Android 原生版本，已经换完 bash/node/python/git/jq/make/file 这一批
+- **Ubuntu 自带的命令基本跑不了** · 它们是 glibc 程序，App 沙箱会直接杀掉（SIGSYS）· 能用的命令看上面[工具链](#工具链)那一节，都是换过的 Android 原生版本，没列进去的就是还没换
 - 目标目录必须在可写区（工作区或 `$TMPDIR`），`/tmp` 不存在
 - 局域网模式下手机要留在后台活着，厂商省电策略该杀还是杀
 
