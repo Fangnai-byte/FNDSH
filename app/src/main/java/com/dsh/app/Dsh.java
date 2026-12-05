@@ -179,6 +179,8 @@ public final class Dsh {
                 {"bash", nativeDir + "/libbash.so"},      // bionic bash，位于可执行目录
                 {"node", nativeDir + "/libnode.so"},      // bionic node，同上
                 {"sh", "/system/bin/sh"},                 // toybox sh
+                {"python3", nativeDir + "/libpythonbin.so"},
+                {"python", nativeDir + "/libpythonbin.so"},
                 {"rg", nativeDir + "/librg.so"},          // bionic ripgrep
                 {"git", nativeDir + "/libgit.so"},        // bionic git（仅本地操作，push/pull 需要 libexec 里的 helper）
         };
@@ -614,6 +616,7 @@ public final class Dsh {
                 + (use3 ? "/libprootloader3.so" : (use2 ? "/libprootloader2.so" : "/libprootloader.so")));
         env.put("PROOT_L2S_DIR", new File(root, ".l2s").getAbsolutePath());
         if (bareMode(ctx) || bareMuslMode(ctx)) {
+            Bootstrap.ensurePythonStdlib(ctx, root);
             ensureBashEnv(root, ctx.getApplicationInfo().nativeLibraryDir);
             ensureGitJs(ctx, root);
             selfCheckGit(ctx, ctx.getApplicationInfo().nativeLibraryDir);
@@ -639,6 +642,12 @@ public final class Dsh {
             if (bashInit.isFile()) {
                 env.put("BASH_ENV", bashInit.getAbsolutePath());
                 env.put("DSHAPP_INIT", bashInit.getAbsolutePath());   // dsh 的 bash 工具会 source 它
+            }
+            java.io.File pyHome = new java.io.File(r, "root/py314");
+            if (pyHome.isDirectory()) {
+                env.put("PYTHONHOME", pyHome.getAbsolutePath());
+                env.put("PYTHONPATH", pyHome.getAbsolutePath() + "/lib/python3.14:"
+                        + pyHome.getAbsolutePath() + "/lib/python3.14/lib-dynload");
             }
             java.io.File bionicRg = new java.io.File(nativeDir, "librg.so");
             if (bionicRg.isFile()) env.put("DSHAPP_RG", bionicRg.getAbsolutePath());

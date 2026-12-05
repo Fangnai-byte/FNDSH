@@ -485,6 +485,21 @@ public final class Bootstrap {
      *    workspace-write 沙箱后端永远不可用，不钉这个每个新会话都拒绝执行命令。
      * 已存在的内容按段落补缺，覆盖安装也能补齐。
      */
+    /** 解出 python 标准库到 <root>/root/py314（资产 py314.tar.gz）。 */
+    static void ensurePythonStdlib(Context ctx, File root) {
+        File marker = new File(ctx.getFilesDir(), ".py314-v3");
+        File dst = new File(root, "root/py314");
+        if (marker.isFile() && dst.isDirectory()) return;
+        // 注意：AGP 会把 assets 里的 xxx.tar.gz 解压并改名成 xxx.tar，open() 拿到的已经是 tar
+        try (java.io.InputStream raw = ctx.getAssets().open("py314.tar")) {
+            int n = TarGz.extract(raw, dst, null);
+            Log.i(TAG, "python 标准库解出 " + n + " 个文件");
+            write(marker, "v1");
+        } catch (Exception e) {
+            Log.w(TAG, "python 标准库解包失败 " + e);
+        }
+    }
+
     private static void seedProfilePatch(File root) throws IOException {
         File profile = new File(root, "root/.dsh/profiles/web");
         if (!profile.isDirectory() && !profile.mkdirs()) return;
