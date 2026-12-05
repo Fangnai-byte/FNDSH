@@ -149,29 +149,13 @@ DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不
 
 
 | 命令 | 来源 | 备注 |
-
-
 |---|---|---|
-
-
 | `bash` `sh` | bionic bash + toybox | 支持嵌套 `bash -c` |
-
-
 | `node` `npm` `npx` `pnpm` | bionic node 24 | `npm run` 能用 |
-
-
 | `python3` | bionic Python 3.14 | 带 sqlite3、ssl、json |
-
-
 | `git` | bionic git 2.56 | 本地命令原生，远程走 JS |
-
-
 | `rg` | bionic ripgrep | 搜代码 |
-
-
 | `jq` `make` `file` | bionic | — |
-
-
 | `ls` `cat` `grep` `sed` `awk` `tar` `curl` `chmod` … | 系统自带 toybox | — |
 
 
