@@ -4,7 +4,7 @@
 
 # FNDSH（手机上跑 dsh）
 
-把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 改为Android_APK· 内置了 bash、node、python、git 一整套工具
+把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 打包成 Android APK · 内置 bash、node、python、git 一整套工具
 
 ## 功能
 
