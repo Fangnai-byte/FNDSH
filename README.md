@@ -2,7 +2,7 @@
   <img src="docs/logo.png" width="140" alt="FNDSH">
 </p>
 
-# FNDSH（手机上跑 dsh）
+# FNDSH
 
 DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不上传数据
 
