@@ -1,0 +1,50 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      # 运行时资产体积太大没进仓库（*.bin / *.tgz），这里造占位文件让打包流程能跑完。
+      # 产出的 APK 只用于验证编译和 R8 配置，不能真机运行。
+      - name: 占位资产
+        run: |
+          mkdir -p app/src/main/assets
+          for f in dsh-runtime.bin offline-rootfs.bin plugins.bin pnpm-runtime.bin \
+                   python-support.bin android-addons.tgz py314.tar.gz magic.mgc; do
+            [ -f "app/src/main/assets/$f" ] || head -c 1024 /dev/zero > "app/src/main/assets/$f"
+          done
+          ls -la app/src/main/assets
+
+      - name: 编译（release，含 R8）
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --stacktrace --no-daemon
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-placeholder-build
+          path: app/build/outputs/apk/release/*.apk
+          retention-days: 7
+
+      - name: 编译失败时贴日志
+        if: failure()
+        run: |
+          tail -n 200 app/build/outputs/logs/*.log 2>/dev/null || true
