@@ -297,67 +297,19 @@ DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不
 
 ## 有哪些命令
 
-
-
-
-
-
-
-
-
-
-
 | 命令 | 来源 | 备注 |
-
 |---|---|---|
-
 | `bash` `sh` | bionic bash + toybox | 支持嵌套 `bash -c` |
-
 | `node` `npm` `npx` `pnpm` | bionic node 24 | `npm run` 能用 |
-
 | `python3` | bionic Python 3.14 | 带 sqlite3、ssl、json |
-
-| `git` | bionic git 2.56 | 本地命令原生，远程走 JS |
-
+| `git` | bionic git 2.56 | 本地命令原生，远程走 JS 实现 |
 | `rg` | bionic ripgrep | 搜代码 |
-
 | `jq` `make` `file` | bionic | — |
+| `ls` `cat` `grep` `sed` `awk` `tar` `curl` `chmod` | 随系统带的 toybox | — |
 
-| `ls` `cat` `grep` `sed` `awk` `tar` `curl` `chmod` … | 系统自带 toybox | — |
+git 第一次提交不用配身份，默认写成 `dsh-agent <dsh@localhost>`
 
-
-
-
-
-
-
-
-
-
-
-`git` 第一次提交不用配身份，默认写成 `dsh-agent <dsh@localhost>`
-
-
-
-
-
-
-
-
-
-
-
-临时目录是 `$HOME/.fndsh/tmp`，根目录只读，系统里没有 `/tmp`
-
-
-
-
-
-
-
-
-
-
+临时目录是 `$HOME/.fndsh/tmp`，系统里没有 `/tmp`，往 `/tmp` 写会失败
 
 ## 换壁纸与配色
 
