@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_HOME: /usr/local/lib/android/sdk
+
 jobs:
   compile:
     runs-on: ubuntu-latest
@@ -18,22 +22,16 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: 安装 Android 命令行工具
-        uses: android-actions/setup-android@v3
-
-      - name: 接受 SDK 许可
-        run: yes | sdkmanager --licenses > /dev/null || true
-
-      # compileSdk 37 比较新，runner 镜像里没有。项目里 android.builder.sdkDownload=false
-      # 关掉了自动下载，这里用 -P 覆盖回 true，让 AGP 自己拉需要的 platform。
-      - name: 预装 platform 与 build-tools
+      # ubuntu-latest 自带 Android SDK，直接用，不再装命令行工具（那个 action 会失败）
+      - name: 检查 SDK
         run: |
-          sdkmanager "platforms;android-37" "build-tools;37.0.0" 2>/dev/null \
-            || sdkmanager "platforms;android-36" "build-tools;36.0.0" 2>/dev/null \
-            || echo "预装失败，交给 AGP 自动下载"
+          ls "$ANDROID_SDK_ROOT" || true
+          ls "$ANDROID_SDK_ROOT/platforms" 2>/dev/null || true
+          echo "---"
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
-      # 运行时资产体积太大没进仓库（*.bin / *.tgz），造占位文件让打包流程能跑完。
-      # 产出的 APK 只验证编译和 R8 配置，不能真机运行。
+      # compileSdk 37 较新，预装里可能没有。项目关掉了自动下载，这里用 -P 打开，
+      # 让 AGP 自己拉需要的 platform；拉不下来就当 CI 只做编译校验。
       - name: 占位资产
         run: |
           mkdir -p app/src/main/assets
@@ -48,7 +46,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle', 'gradle.properties') }}
           restore-keys: ${{ runner.os }}-gradle-
 
       - name: 编译（release，含 R8）
