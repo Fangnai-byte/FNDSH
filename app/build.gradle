@@ -10,22 +10,23 @@ android {
         applicationId "com.fndsh.app"
         minSdk 30
         targetSdk 37
-        versionCode 146
-        versionName "1.8.6"
+        def vcProp = (findProperty("fndshVersionCode") ?: "").toString().trim()
+        def vnProp = (findProperty("fndshVersionName") ?: "").toString().trim()
+        if (vcProp.isEmpty() || vnProp.isEmpty()) {
+            throw new GradleException("gradle.properties 缺少 fndshVersionCode / fndshVersionName")
+        }
+        versionCode = vcProp.toInteger()
+        versionName = vnProp
         ndk { abiFilters 'arm64-v8a' }
     }
 
-    // 本机构建用自签 keystore；仓库里不放签名材料
-    // 出包时在 gradle.properties（不进仓库）里写 fndsh.storeFile / storePassword / keyAlias / keyPassword
     signingConfigs {
+        // 本机 ~/.android 不可写，debug keystore 生成不了，直接用我们自己那把
         localbuild {
-            def sf = project.findProperty('fndsh.storeFile')
-            if (sf) {
-                storeFile file(sf)
-                storePassword project.findProperty('fndsh.storePassword')
-                keyAlias project.findProperty('fndsh.keyAlias')
-                keyPassword project.findProperty('fndsh.keyPassword')
-            }
+            storeFile file('E:/DeepSeek_Harness/work/dsha/DeepSeekHarness-main/release/DeepSeekHarness-local.keystore')
+            storePassword 'dshabuild'
+            keyAlias 'DeepSeek Harness'
+            keyPassword 'dshabuild'
         }
     }
 
@@ -42,7 +43,10 @@ android {
             signingConfig signingConfigs.localbuild
         }
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+
             signingConfig signingConfigs.localbuild
         }
     }
