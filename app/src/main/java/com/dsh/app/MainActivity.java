@@ -80,6 +80,7 @@ public class MainActivity extends Activity {
     private volatile boolean resumeCheckPending;
     private volatile long bootStartedAt;
     private volatile boolean watchdogStarted;
+    private volatile Thread watchdogThread;
     /** 悬浮条当前归属的会话：多个会话同时生成时只让一个占用，避免来回抢。 */
     private volatile String overlayOwner = "";
     private volatile long overlayOwnerAt;
@@ -318,7 +319,8 @@ public class MainActivity extends Activity {
             if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                     != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 try {
-                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 0x4453);
+                    ui(() -> requestPermissions(
+                            new String[]{"android.permission.POST_NOTIFICATIONS"}, 0x4453));
                 } catch (Exception ignored) {
                 }
             }
@@ -594,8 +596,12 @@ public class MainActivity extends Activity {
                 + ".dshapp-msg pre,.dshapp-msg code{background-color:rgba(0,0,0,0.45) !important;}"
                 + ".dshapp-msg svg{color:inherit !important;}";
         sb.append("var PCSS=").append(jsStr(css)).append(";");
-        sb.append("var pst=document.getElementById('fndsh-pal')||(function(){var s=document.createElement('style');s.id='fndsh-pal';")
-          .append("(document.head||document.documentElement).appendChild(s);return s;})();");
+        sb.append("var pst=document.getElementById('fndsh-pal');")
+          .append("if(!pst){pst=document.createElement('style');pst.id='fndsh-pal';}")
+          .append("function insPal(n){var h=document.head||document.documentElement;")
+          .append("if(!h){if(n<200)setTimeout(function(){insPal(n+1);},50);return;}")
+          .append("if(pst.parentNode!==h)h.appendChild(pst);}")
+          .append("insPal(0);");
         sb.append("pst.textContent=PCSS;");
         sb.append("function hoistPal(){try{var h=document.head||document.documentElement;if(h&&h.lastElementChild!==pst)h.appendChild(pst);}catch(e){}}");
         sb.append("hoistPal();setTimeout(hoistPal,900);setInterval(hoistPal,2500);");
@@ -659,6 +665,32 @@ public class MainActivity extends Activity {
     }
 
     /** 查 GitHub Releases 最新版，比版本号。 */
+    /** 语义比较版本号：1.10.0 要大于 1.9.0，别用字符串比。 */
+    private static int compareVersion(String a, String b) {
+        String[] x = a.split("\\.", -1);
+        String[] y = b.split("\\.", -1);
+        int n = Math.max(x.length, y.length);
+        for (int i = 0; i < n; i++) {
+            int p = i < x.length ? parseIntSafe(x[i]) : 0;
+            int q = i < y.length ? parseIntSafe(y[i]) : 0;
+            if (p != q) return p > q ? 1 : -1;
+        }
+        return 0;
+    }
+
+    private static int parseIntSafe(String v) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            if (c >= '0' && c <= '9') b.append(c); else break;
+        }
+        try {
+            return b.length() == 0 ? 0 : Integer.parseInt(b.toString());
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     private void checkUpdate() {
         toast("正在检查…");
         new Thread(() -> {
@@ -689,7 +721,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     String cur = versionText();
                     if (fTag.isEmpty()) { toast("查不到最新版本"); return; }
-                    if (fTag.equals(cur)) { toast("已经是最新版本 " + cur); return; }
+                    if (compareVersion(fTag, cur.replaceFirst("^v", "")) <= 0) { toast("已经是最新版本 " + cur); return; }
                     new android.app.AlertDialog.Builder(this)
                             .setTitle("有新版本")
                             .setMessage("当前 " + cur + "，最新 " + fTag)
@@ -849,8 +881,8 @@ public class MainActivity extends Activity {
             Palette pal = Palette.fromBitmap(bmp);
             pal.save(getFilesDir());
             saveWallpaper(bmp);
-            appendLog("[palette] 调试取色 bg1=" + String.format("%08x", pal.bg1)
-                    + " accent=" + String.format("%08x", pal.accent));
+            appendLog("[palette] 调试取色 bg1=" + String.format(java.util.Locale.US, "%08x", pal.bg1)
+                    + " accent=" + String.format(java.util.Locale.US, "%08x", pal.accent));
             src.renameTo(new java.io.File(getFilesDir(), "palette-test.done.jpg"));
         } catch (Exception e) {
             appendLog("[palette] 调试取色失败 " + e);
@@ -981,8 +1013,8 @@ public class MainActivity extends Activity {
                 Palette pal = Palette.fromBitmap(bmp);
                 pal.save(getFilesDir());
                 saveWallpaper(bmp);
-                appendLog("[palette] 取色完成 bg1=" + String.format("%08x", pal.bg1)
-                        + " accent=" + String.format("%08x", pal.accent));
+                appendLog("[palette] 取色完成 bg1=" + String.format(java.util.Locale.US, "%08x", pal.bg1)
+                        + " accent=" + String.format(java.util.Locale.US, "%08x", pal.accent));
                 runOnUiThread(() -> {
                     toast("壁纸和配色已更新，正在刷新");
                     if (web != null) {
@@ -996,6 +1028,146 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> toast("取色失败：" + e));
             }
         }).start();
+    }
+
+    /** 权限中心：把三项容易被系统挡住的能力集中到这里，每项一个跳转。 */
+    /** 编辑 files/env.local：每行 KEY=VALUE，重启 dsh 后注入进程环境。 */
+    private void editEnvLocal() {
+        java.io.File f = new java.io.File(getFilesDir(), "env.local");
+        String cur = "";
+        try {
+            if (f.isFile()) {
+                cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) { }
+        final android.widget.EditText et = new android.widget.EditText(this);
+        et.setText(cur);
+        et.setHint("DEEPSEEK_API_KEY=sk-xxx");
+        et.setMinLines(5);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("环境变量")
+                .setView(et)
+                .setPositiveButton("保存并重启 dsh", (d, w) -> {
+                    try {
+                        java.nio.file.Files.write(f.toPath(),
+                                et.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        toast("已保存，重启后生效");
+                        requestRestart("env");
+                    } catch (Exception e) {
+                        toast("保存失败：" + e);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 权限中心：三项各一行，点哪行走哪条的跳转。 */
+    private void showPermissionCenter() {
+        boolean overlay = ensureOverlayPermission(false);
+        boolean notify = android.os.Build.VERSION.SDK_INT < 33
+                || checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        boolean battery = true;
+        try {
+            android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+            battery = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception ignored) { }
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(6), dp(6), dp(6), dp(20));
+
+        list.addView(settingsRow("悬浮窗",
+                overlay ? "已允许 · 顶部那颗灵动岛要用" : "未允许 · 点这里去开",
+                overlay ? "#8FCB9B" : "#F2A08C",
+                v -> {
+                    try {
+                        openOverlaySettings();
+                    } catch (Exception e) {
+                        appendLog("[perm] 悬浮窗设置打不开 " + e);
+                        openAppDetails();
+                    }
+                }));
+
+        list.addView(settingsRow("通知",
+                notify ? "已允许" : "未允许 · 点这里去开",
+                notify ? "#8FCB9B" : "#F2A08C",
+                v -> openNotificationSettings()));
+
+        list.addView(settingsRow("后台保活",
+                battery ? "已加入电池优化白名单" : "未加入 · 锁屏后容易被杀",
+                battery ? "#8FCB9B" : "#F2A08C",
+                v -> openBatterySettings()));
+
+        list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
+                v -> closeOverlay()));
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(list);
+        openOverlay(panelShell("权限", sv));
+    }
+
+    private void openNotificationSettings() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 0x62);
+                return;
+            }
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            appendLog("[perm] 已跳通知设置");
+        } catch (Exception e) {
+            appendLog("[perm] 通知设置打不开 " + e);
+            openAppDetails();
+        }
+    }
+
+    /**
+     * 后台保活：优先弹「是否忽略电池优化」的应用级授权框（不跳厂商设置页，避免白屏），
+     * 弹不出来再退到应用详情页。
+     */
+    private void openBatterySettings() {
+        String pkg = getPackageName();
+        try {
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(android.net.Uri.parse("package:" + pkg));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            appendLog("[perm] 已请求忽略电池优化");
+            return;
+        } catch (Exception e) {
+            appendLog("[perm] 授权框打不开 " + e);
+        }
+        try {
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            appendLog("[perm] 已跳电池优化列表");
+            return;
+        } catch (Exception e) {
+            appendLog("[perm] 电池列表打不开 " + e);
+        }
+        openAppDetails();
+    }
+
+    private void openAppDetails() {
+        try {
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            i.setData(android.net.Uri.parse("package:" + getPackageName()));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("打不开应用详情页");
+        }
     }
 
     private void showSettings() {
@@ -1022,6 +1194,10 @@ public class MainActivity extends Activity {
                 v -> showLanAddress()));
         list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
                 v -> closeOverlay()));
+        list.addView(settingsRow("自定义环境变量", "写在 files/env.local，每行 KEY=VALUE", "#B5A79D",
+                v -> editEnvLocal()));
+        list.addView(settingsRow("权限", "悬浮窗 / 通知 / 后台保活", "#B5A79D",
+                v -> showPermissionCenter()));
         list.addView(settingsRow("运行日志", "看 dsh 的输出和 App 自己的诊断日志", "#B5A79D",
                 v -> showLogPanel()));
         list.addView(settingsRow("开源许可", "第三方组件与许可证", "#B5A79D",
@@ -1299,7 +1475,7 @@ public class MainActivity extends Activity {
                         + "var all=document.querySelectorAll('[class*=\"_session\"],[class*=\"_row\"]');"
                         + "var res=[],seen=[];"
                         + "for(var i=0;i<all.length;i++){var e=all[i];"
-                        + "var t=(e.innerText||'').replace(/\s+/g,' ').trim();"
+                        + "var t=(e.innerText||'').replace(/\\s+/g,' ').trim();"
                         + "if(!t||t.length<1||t.length>60)continue;"
                         + "if(e.querySelector('[class*=\"_session\"],[class*=\"_row\"]'))continue;"
                         + "if(seen.indexOf(t)>=0)continue;seen.push(t);res.push(e);}"
@@ -1541,12 +1717,23 @@ public class MainActivity extends Activity {
             ui(() -> line("正在导入备份…"));
             try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new IOException("读不到备份文件");
+                // 先停 dsh：它还在写 root/.dsh，边写边还原会把会话文件写坏
+                ui(() -> line("先停 dsh，避免和还原并发写…"));
+                try {
+                    if (dsh != null && dsh.isRunning()) {
+                        dsh.stopAndWait(15000);
+                        appendLog("[backup] dsh 已停");
+                    }
+                } catch (Exception e) {
+                    appendLog("[backup] 停 dsh 失败 " + e);
+                }
                 int count = Backup.restore(this, in, text -> ui(() -> line(text)));
                 appendLog("[backup] 还原 " + count + " 个文件");
                 ui(() -> line("已还原 " + count + " 个文件，正在重启 dsh…"));
                 requestRestart("restore");
             } catch (Exception e) {
                 appendLog("[backup] 导入失败: " + e);
+                requestRestart("restore-fail");   // dsh 已停，失败也要拉起来
                 ui(() -> {
                     line("导入失败：" + e.getMessage());
                     setExpanded(true);
@@ -1578,7 +1765,7 @@ public class MainActivity extends Activity {
         byte[] random = new byte[24];
         new java.security.SecureRandom().nextBytes(random);
         StringBuilder hex = new StringBuilder();
-        for (byte b : random) hex.append(String.format("%02x", b));
+        for (byte b : random) hex.append(String.format(java.util.Locale.US, "%02x", b));
         String token = hex.toString();
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
             out.write(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -1964,13 +2151,24 @@ public class MainActivity extends Activity {
         if (bootedOnce) {
             appendLog("[boot] already-booted skip");
             // Activity 重建（从后台回来）不会再 boot，这里补一次打开，否则会卡在启动页
-            final String u = authUrl;
+            String u = authUrl;
+            if (u == null || u.isEmpty()) {
+                String tail = tailFile(new java.io.File(getFilesDir(), "dsh-web.log"), 200);
+                java.util.regex.Matcher m = Dsh.AUTH.matcher(tail);
+                if (m.find()) { u = m.group(); authUrl = u; appendLog("[boot] 从日志恢复鉴权链接"); }
+            }
+            if (u == null || u.isEmpty()) {
+                appendLog("[boot] 没有鉴权链接，显式重启一次");
+                requestRestart("reopen");
+                return;
+            }
+            final String uf = u;
             final WebView wv = web;
-            if (u != null && !u.isEmpty() && wv != null) {
+            if (uf != null && !uf.isEmpty() && wv != null) {
                 ui(() -> {
                     final WebView w2 = web;
                     if (w2 == null || isDestroyed() || isFinishing()) return;
-                    if (w2.getUrl() == null || w2.getUrl().startsWith("about:")) w2.loadUrl(u);
+                    if (w2.getUrl() == null || w2.getUrl().startsWith("about:")) w2.loadUrl(uf);
                     dismissSplash();
                 });
             }
@@ -2091,20 +2289,60 @@ public class MainActivity extends Activity {
         if (Looper.myLooper() == Looper.getMainLooper()) r.run();
         else main.post(r);
     }
+    /** 写日志的队列，后台单线程消费，主线程不再开关文件流。 */
+    private static final java.util.concurrent.BlockingQueue<String> LOG_QUEUE =
+            new java.util.concurrent.LinkedBlockingQueue<>();
+    private static Thread logWriter;
+
     private void appendLog(String text) {
         if (text == null) return;
+        // 界面部分仍在主线程做
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post(() -> appendLog(text));
             return;
         }
+        String stamp = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                .format(new java.util.Date());
+        String lined = stamp + " " + text;
         if (log.length() > 80_000) log.delete(0, log.length() - 60_000);
-        log.append(text).append('\n');
+        log.append(lined).append('\n');
         logView.setText(log);
         if (expanded) logBox.post(() -> logBox.fullScroll(View.FOCUS_DOWN));
-        try (FileOutputStream out = new FileOutputStream(appLogFile != null ? appLogFile : logFile, true)) {
-            out.write((text + "\n").getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-        }
+        // 落盘交给后台线程
+        LOG_QUEUE.offer(lined);
+        ensureLogWriter();
+    }
+
+    private void ensureLogWriter() {
+        if (logWriter != null) return;
+        logWriter = new Thread(() -> {
+            try (java.io.BufferedWriter w = new java.io.BufferedWriter(
+                    new java.io.OutputStreamWriter(new java.io.FileOutputStream(
+                            appLogFile != null ? appLogFile : logFile, true),
+                            java.nio.charset.StandardCharsets.UTF_8))) {
+                while (true) {
+                    String line = LOG_QUEUE.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+                    if (line == null) {
+                        w.flush();
+                        continue;
+                    }
+                    w.write(line);
+                    w.write('\n');
+                    int n = 1;
+                    while (n < 50) {
+                        String more = LOG_QUEUE.poll();
+                        if (more == null) break;
+                        w.write(more);
+                        w.write('\n');
+                        n++;
+                    }
+                    w.flush();
+                }
+            } catch (Exception ignored) {
+            }
+        }, "log-writer");
+        logWriter.setDaemon(true);
+        logWriter.start();
     }
     private void line(String text) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -2141,11 +2379,11 @@ public class MainActivity extends Activity {
     }
     /** 看门狗：每 5 秒发一次真 HTTP 请求，连续 3 次失败就重启 dsh。 */
     private void startWatchdog() {
-        if (watchdogStarted) return;
+        if (watchdogStarted) return;   // 静态标记：Activity 重建后不会重复起
         watchdogStarted = true;
         Thread t = new Thread(() -> {
             int fails = 0;
-            while (!isFinishing() && !isDestroyed()) {
+            while (!Thread.currentThread().isInterrupted() && !isFinishing() && !isDestroyed()) {
                 try {
                     Thread.sleep(5_000);
                 } catch (InterruptedException e) {
@@ -2172,6 +2410,7 @@ public class MainActivity extends Activity {
             }
         }, "dsh-watchdog");
         t.setDaemon(true);
+        watchdogThread = t;
         t.start();
     }
     /** 发一个真实的 HTTP 请求判断服务是否活着（只看 connect 不够：backlog 满时握手也会成功）。 */
@@ -2344,6 +2583,21 @@ public class MainActivity extends Activity {
             if (web != null) { web.destroy(); web = null; }
         } catch (Exception ignored) { }
         super.onDestroy();
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        try {
+            if (intent != null && intent.getBooleanExtra("restart_dsh", false)) {
+                intent.removeExtra("restart_dsh");
+                appendLog("[notify] 从通知栏触发重启");
+                requestRestart("notify");
+            }
+        } catch (Exception e) {
+            appendLog("[notify] onNewIntent 失败 " + e);
+        }
     }
 
     @Override

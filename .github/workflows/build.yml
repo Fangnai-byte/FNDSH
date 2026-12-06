@@ -40,6 +40,27 @@ jobs:
             [ -f "app/src/main/assets/$f" ] || head -c 1024 /dev/zero > "app/src/main/assets/$f"
           done
 
+      # 真资产没进仓库，但 Release 的 APK 里有：解包回填，让 CI 出能装的包。
+      # 取不到 Release（首次发布前）就保留占位，CI 退化为纯编译校验。
+      - name: 从最新 Release 回填真实资产
+        run: |
+          APK_URL="$(curl -sf https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest \
+            | grep -o '"browser_download_url": *"[^"]*\.apk"' | head -1 | cut -d'"' -f4 || true)"
+          if [ -z "$APK_URL" ]; then
+            echo "没有可用 Release，保留占位资产"
+            exit 0
+          fi
+          echo "下载 $APK_URL"
+          curl -sfL -o /tmp/fndsh.apk "$APK_URL"
+          unzip -o -j /tmp/fndsh.apk 'assets/*' \
+            -x 'assets/py314.tar' 'assets/py314.tar.gz' 'assets/magic.mgc' \
+               'assets/THIRD-PARTY-NOTICES.md' -d /tmp/ra
+          unzip -o -j /tmp/fndsh.apk 'lib/arm64-v8a/*' -d /tmp/rl
+          cp /tmp/ra/* app/src/main/assets/ || true
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp /tmp/rl/* app/src/main/jniLibs/arm64-v8a/
+          ls -la app/src/main/assets/ app/src/main/jniLibs/arm64-v8a/
+
       - name: 缓存 Gradle
         uses: actions/cache@v4
         with:
@@ -52,12 +73,14 @@ jobs:
       - name: 编译（release，含 R8）
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+          ./gradlew :app:assembleRelease :app:assembleDebug --no-daemon --stacktrace \
             -Pandroid.builder.sdkDownload=true
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: apk-placeholder-build
-          path: app/build/outputs/apk/release/*.apk
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/apk/debug/*.apk
           retention-days: 7

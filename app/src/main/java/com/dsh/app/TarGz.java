@@ -85,6 +85,14 @@ public final class TarGz {
                     break;
                 }
                 case '2': {
+                    // 软链目标也要落在 rootfs 内：绝对路径直接拒绝，相对路径解析后校验
+                    String resolved = new File(link).isAbsolute()
+                            ? link
+                            : new File(target.getParentFile(), link).getCanonicalPath();
+                    if (!resolved.equals(rootPath) && !resolved.startsWith(rootPath + File.separator)) {
+                        files++;
+                        break;   // 指向外部的软链一律不建
+                    }
                     mkdirs(target.getParentFile());
                     if (target.exists() || isSymlink(target)) target.delete();
                     try {
@@ -97,6 +105,15 @@ public final class TarGz {
                     break;
                 }
                 case '1': {
+                    // 硬链目标同样要落在 rootfs 内
+                    String hresolved = new File(link).isAbsolute()
+                            ? link
+                            : new File(target.getParentFile(), link).getCanonicalPath();
+                    if (!hresolved.equals(rootPath) && !hresolved.startsWith(rootPath + File.separator)) {
+                        files++;
+                        break;
+                    }
+
                     mkdirs(target.getParentFile());
                     File src = new File(root, link);
                     if (target.exists()) target.delete();

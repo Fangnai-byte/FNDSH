@@ -570,12 +570,25 @@ public final class Bootstrap {
         }
     }
 
+    /** 资产名在不同构建产物里可能是 .tar 也可能是 .tar.gz，两个都试。 */
+    private static java.io.InputStream openAsset(Context ctx, String... names) throws java.io.IOException {
+        java.io.IOException last = null;
+        for (String n : names) {
+            try {
+                return ctx.getAssets().open(n);
+            } catch (java.io.IOException e) {
+                last = e;
+            }
+        }
+        throw last == null ? new java.io.IOException("asset missing") : last;
+    }
+
     static void ensurePythonStdlib(Context ctx, File root) {
         File marker = new File(ctx.getFilesDir(), ".py314-v3");
         File dst = new File(root, "root/py314");
         if (marker.isFile() && dst.isDirectory()) return;
         // 注意：AGP 会把 assets 里的 xxx.tar.gz 解压并改名成 xxx.tar，open() 拿到的已经是 tar
-        try (java.io.InputStream raw = ctx.getAssets().open("py314.tar")) {
+        try (java.io.InputStream raw = openAsset(ctx, "py314.tar", "py314.tar.gz")) {
             int n = TarGz.extract(raw, dst, null);
             Log.i(TAG, "python 标准库解出 " + n + " 个文件");
             write(marker, "v1");

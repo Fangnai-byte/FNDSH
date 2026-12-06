@@ -40,6 +40,9 @@ android {
         jniLibs {
             // libnode.so 其实是可执行的 node 二进制，不能被 strip 成库
             keepDebugSymbols += "**/libnode.so"
+            // 老式打包：.so 解到 lib 目录而不是从 apk 里映射，libnode 才能被 exec
+            useLegacyPackaging = true
+            excludes += ['**/x86/**', '**/x86_64/**', '**/armeabi/**', '**/armeabi-v7a/**']
         }
     }
 
@@ -54,13 +57,6 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
 
             if (hasKeystore) signingConfig signingConfigs.localbuild
-        }
-    }
-
-    packagingOptions {
-        jniLibs {
-            useLegacyPackaging = true
-            excludes += ['**/x86/**', '**/x86_64/**', '**/armeabi/**', '**/armeabi-v7a/**']
         }
     }
 

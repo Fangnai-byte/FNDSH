@@ -23,7 +23,7 @@ public final class Dsh {
     private static final String TAG = "DSHApp";
     // dsh 打印的是 `dsh web: http://127.0.0.1:<port>/?token=…`。放宽一点：
     // 允许 localhost、中间带路径、后面还有别的参数。
-    private static final Pattern AUTH = Pattern.compile(
+    static final Pattern AUTH = Pattern.compile(
             "https?://[^\\s/\"]+(?::\\d+)?\\S*?[?&]token=[A-Za-z0-9_\\-]+");
 
     public interface Listener {
@@ -655,6 +655,26 @@ public final class Dsh {
                 env.put("BASH_ENV", bashInit.getAbsolutePath());
                 env.put("DSHAPP_INIT", bashInit.getAbsolutePath());   // dsh 的 bash 工具会 source 它
             }
+            // 用户自定义环境变量：files/env.local，每行 KEY=VALUE，重启后仍然生效
+            try {
+                java.io.File envLocal = new java.io.File(ctx.getFilesDir(), "env.local");
+                if (envLocal.isFile()) {
+                    java.util.List<String> lines = java.nio.file.Files.readAllLines(
+                            envLocal.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+                    for (String raw : lines) {
+                        String line = raw.trim();
+                        if (line.isEmpty() || line.startsWith("#")) continue;
+                        int eq = line.indexOf('=');
+                        if (eq <= 0) continue;
+                        String k = line.substring(0, eq).trim();
+                        String v = line.substring(eq + 1).trim();
+                        if (!k.isEmpty()) env.put(k, v);
+                    }
+                    Log.i("FNDSH", "已加载 env.local");
+                }
+            } catch (Exception e) {
+                Log.w("FNDSH", "env.local 读取失败 " + e);
+            }
             java.io.File magicDb = new java.io.File(r, "root/magic.mgc");
             if (magicDb.isFile()) env.put("MAGIC", magicDb.getAbsolutePath());
             java.io.File pyHome = new java.io.File(r, "root/py314");
@@ -716,24 +736,51 @@ public final class Dsh {
         builder.redirectErrorStream(true);
         applyEnv(builder, ctx, root, nativeDir, libDir, tmpDir);
         Process process = builder.start();
-        StringBuilder out = new StringBuilder();
-        try (java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                out.append(line).append('\n');
-                if (out.length() > 200_000) break;
-            }
-        }
+
+        // stdin 必须关掉：命令等输入时会一直卡在读上，超时就永远不生效
         try {
-            if (!process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
-                process.destroyForcibly();
-                out.append("\n[超时 ").append(timeoutSeconds).append("s，已终止]\n");
-            }
+            process.getOutputStream().close();
+        } catch (Exception ignored) { }
+
+        final StringBuilder out = new StringBuilder();
+        // 读放在独立线程里，主线程只负责等超时；否则命令无输出时 readLine() 先卡住
+        Thread readerThread = new Thread(() -> {
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(process.getInputStream(),
+                            java.nio.charset.StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    synchronized (out) {
+                        out.append(line).append('\n');
+                        if (out.length() > 200_000) break;
+                    }
+                }
+            } catch (Exception ignored) { }
+        }, "runOnce-reader");
+        readerThread.setDaemon(true);
+        readerThread.start();
+
+        boolean finished = false;
+        try {
+            finished = process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        return out.toString();
+        if (!finished) {
+            process.destroyForcibly();
+            synchronized (out) {
+                out.append("\n[超时 ").append(timeoutSeconds).append("s，已终止]\n");
+            }
+        }
+        // 收尾：等读线程把剩余输出吐出来，最多再等 1 秒
+        try {
+            readerThread.join(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        synchronized (out) {
+            return out.toString();
+        }
     }
 
     private static void copyNative(String nativeDir, String name, File target) throws IOException {

@@ -160,11 +160,11 @@ public final class Palette {
     }
 
     private static String hex(int c) {
-        return String.format("%08x", c);
+        return String.format(java.util.Locale.US, "%08x", c);
     }
 
     private static String rgba(int c, float alpha) {
-        return String.format("rgba(%d, %d, %d, %.2f)",
+        return String.format(java.util.Locale.US, "rgba(%d, %d, %d, %.2f)",
                 Color.red(c), Color.green(c), Color.blue(c), alpha);
     }
 

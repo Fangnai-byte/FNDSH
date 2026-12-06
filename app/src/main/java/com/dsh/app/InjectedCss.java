@@ -204,7 +204,11 @@ final class InjectedCss {
         if (on(cfgDir, "css")) sb.append(";(function(){try{")
                 .append("var id='dshapp-patch';")
                 .append("var el=document.getElementById(id);")
-                .append("if(!el){el=document.createElement('style');el.id=id;(document.head||document.documentElement).appendChild(el);}")
+                .append("if(!el){el=document.createElement('style');el.id=id;}")
+                .append("function ins(n){var h=document.head||document.documentElement;")
+                .append("if(!h){if(n<200)setTimeout(function(){ins(n+1);},50);return;}")
+                .append("if(el.parentNode!==h)h.appendChild(el);}")
+                .append("ins(0);")
                 .append("el.textContent=`").append(style).append("`;")
                 .append("}catch(e){console.error('dshapp-patch',e);}})();");
 
@@ -220,7 +224,7 @@ final class InjectedCss {
                 .append("if(el.parentElement&&el.parentElement.closest&&el.parentElement.closest('.dshapp-msg'))return;")   // 嵌套的跳过，避免叠多层
                 .append("if(el.offsetHeight<2){skipped++;return;}")
                 .append("if(!el.innerText||!el.innerText.trim()){skipped++;return;}")
-                .append("if(el.offsetHeight>window.innerHeight*2.5){skipped++;return;}")
+                .append("if(el.offsetHeight>window.innerHeight*8){skipped++;return;}")   // 只有极端长的块才跳过
                 .append("if(el.querySelector('[class*=\"_userRow\"]')){skipped++;return;}")   // 用户消息不要玻璃                                                            // 只排除真正隐藏的
 
                 .append("el.classList.add('dshapp-msg');}")
@@ -237,7 +241,7 @@ final class InjectedCss {
                 .append(").observe(document.body,{childList:true,subtree:true});")
                 .append("setInterval(function(){")
                 .append("var rest=document.querySelectorAll('[class*=\"" + "' + HIT + '" + "\"]:not(.dshapp-msg)');")
-                .append("for(var i=0;i<rest.length;i++)tag(rest[i]);},15000);")
+                .append("for(var i=0;i<rest.length;i++)tag(rest[i]);},1200);")
                 .append("console.log('[dshapp] messages='+document.querySelectorAll('.dshapp-msg').length+' skipped='+skipped);}")
                 .append("if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else{boot();}")
                 .append("})();");
