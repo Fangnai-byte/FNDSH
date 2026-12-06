@@ -126,15 +126,15 @@ DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不
 
 
 
-   - `node_modules`（dsh 本体和依赖）302 MB
+   - `node_modules`（dsh 本体和依赖）约 870 MB
 
 
 
-   - 系统库和命令行工具 302 MB
+   - 系统库和命令行工具约 90 MB
 
 
 
-   - 工作区、dex、缓存这些剩下几百 MB
+   - Ubuntu 基础系统解包后约 400 MB，剩下是工作区和缓存
 
 
 
@@ -727,7 +727,7 @@ export JAVA_HOME=/path/to/jdk-21
 
 
 
-运行时资产（`offline-rootfs.bin`、`dsh-runtime.bin`、`plugins.bin` 等，加起来约 302 MB）体积太大没进仓库，要自己出包得先从 [Releases](https://github.com/Fangnai-byte/FNDSH/releases) 下载一份 APK 解包取出，或者联系维护者
+运行时资产（`offline-rootfs.bin`、`dsh-runtime.bin`、`plugins.bin` 等，加起来约 400 MB）体积太大没进仓库，要自己出包得先从 [Releases](https://github.com/Fangnai-byte/FNDSH/releases) 下载一份 APK 解包取出，或者联系维护者
 
 
 
