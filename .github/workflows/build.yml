@@ -18,11 +18,22 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Android SDK
+      - name: 安装 Android 命令行工具
         uses: android-actions/setup-android@v3
 
-      # 运行时资产体积太大没进仓库（*.bin / *.tgz），这里造占位文件让打包流程能跑完。
-      # 产出的 APK 只用于验证编译和 R8 配置，不能真机运行。
+      - name: 接受 SDK 许可
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      # compileSdk 37 比较新，runner 镜像里没有。项目里 android.builder.sdkDownload=false
+      # 关掉了自动下载，这里用 -P 覆盖回 true，让 AGP 自己拉需要的 platform。
+      - name: 预装 platform 与 build-tools
+        run: |
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" 2>/dev/null \
+            || sdkmanager "platforms;android-36" "build-tools;36.0.0" 2>/dev/null \
+            || echo "预装失败，交给 AGP 自动下载"
+
+      # 运行时资产体积太大没进仓库（*.bin / *.tgz），造占位文件让打包流程能跑完。
+      # 产出的 APK 只验证编译和 R8 配置，不能真机运行。
       - name: 占位资产
         run: |
           mkdir -p app/src/main/assets
@@ -30,12 +41,21 @@ jobs:
                    python-support.bin android-addons.tgz py314.tar.gz magic.mgc; do
             [ -f "app/src/main/assets/$f" ] || head -c 1024 /dev/zero > "app/src/main/assets/$f"
           done
-          ls -la app/src/main/assets
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ${{ runner.os }}-gradle-
 
       - name: 编译（release，含 R8）
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --stacktrace --no-daemon
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+            -Pandroid.builder.sdkDownload=true
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
@@ -43,8 +63,3 @@ jobs:
           name: apk-placeholder-build
           path: app/build/outputs/apk/release/*.apk
           retention-days: 7
-
-      - name: 编译失败时贴日志
-        if: failure()
-        run: |
-          tail -n 200 app/build/outputs/logs/*.log 2>/dev/null || true
