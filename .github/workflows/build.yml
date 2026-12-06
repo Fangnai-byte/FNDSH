@@ -74,7 +74,8 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease :app:assembleDebug --no-daemon --stacktrace \
-            -Pandroid.builder.sdkDownload=true
+            -Pandroid.builder.sdkDownload=true \
+            -PfndshAllowUnsigned=true
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
