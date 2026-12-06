@@ -47,11 +47,19 @@ public final class Bootstrap {
         if (!linux.isDirectory() && !linux.mkdirs()) throw new IOException("无法创建 linux 目录");
 
         // 全都解过了就直接返回，省掉每次冷启动的逐项 exists 检查
-        if (marker(ctx, ".rootfs-ok").isFile()
+        boolean runtimeReady = marker(ctx, ".rootfs-ok").isFile()
                 && marker(ctx, ".runtime-ok-v3").isFile()
                 && marker(ctx, ".py314-v3").isFile()
-                && new File(root, "usr/local/lib/node_modules").isDirectory()) {
-            Log.i(TAG, "运行时已就绪，跳过解包检查");
+                && new File(root, "usr/local/lib/node_modules").isDirectory();
+        if (runtimeReady) {
+            // 解包可跳过，幂等补丁不能跳：APK 升级后 nativeLibraryDir 会变，
+            // cordis.patch.yml 里的 shellPath 还指着旧路径，终端页会静默失效。
+            Log.i(TAG, "运行时已就绪，跳过解包，补丁照跑");
+            try {
+                applyPatches(ctx, root, status);
+            } catch (Exception e) {
+                Log.w(TAG, "补丁应用失败: " + e);
+            }
             return;
         }
 
@@ -217,6 +225,39 @@ public final class Bootstrap {
             write(marker(ctx, ".runtime-ok-v3"), "v1");
         }
 
+        applyPatches(ctx, root, status);
+    }
+
+    /**
+     * 幂等补丁链：每次启动都跑，很便宜（都是字符串比对），但不跑会让功能静默失效。
+     * 快路径（运行时已解包）也必须调用这里。
+     */
+    /**
+     * dsh 要求 .credentials.yaml 顶层带 version: 1。老文件是扁平格式，
+     * 会让 credentials 插件加载失败，连带十几个插件等不到 connection 服务。
+     * 这里在每次启动时补上，缺什么补什么。
+     */
+    private static void ensureCredentialsLayout(File root) {
+        try {
+            java.io.File yml = new java.io.File(root, "root/.dsh/.credentials.yaml");
+            if (!yml.isFile()) return;
+            String text = new String(java.nio.file.Files.readAllBytes(yml.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (text.trim().isEmpty()) return;
+            for (String line : text.split("\n")) {
+                if (line.trim().startsWith("version:")) return;   // 已经合规
+            }
+            String fixed = "version: 1\n" + text;
+            java.nio.file.Files.write(yml.toPath(),
+                    fixed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i(TAG, "credentials 已补 version: 1");
+        } catch (Exception e) {
+            Log.w(TAG, "credentials 修复失败 " + e);
+        }
+    }
+
+    private static void applyPatches(Context ctx, File root, Status status) throws IOException {
+        ensureCredentialsLayout(root);
         ensurePnpmShim(root);
         File l2s = new File(root, ".l2s");
         if (!l2s.isDirectory() && !l2s.mkdirs()) throw new IOException("无法创建 .l2s");
@@ -228,7 +269,7 @@ public final class Bootstrap {
         File workspace = new File(root, "root/workspace");
         if (!workspace.isDirectory() && !workspace.mkdirs()) throw new IOException("无法创建 workspace");
         seedProfilePatch(root);
-        ensureShellPathPatch(root, ctx.getApplicationInfo().nativeLibraryDir);   // 必须在 seed 之后：seed 会重写整份 patch
+        ensureShellPathPatch(root, ctx.getApplicationInfo().nativeLibraryDir);   // 必须在 seed 之后
         ensureBashPathPatch(root);
         installPlugins(ctx, root, status);
         ensureFlockPatch(ctx, root);   // 插件装完可能把补丁覆盖回去

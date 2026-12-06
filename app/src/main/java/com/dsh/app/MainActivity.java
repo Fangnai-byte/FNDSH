@@ -903,14 +903,53 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_IMAGE || resultCode != RESULT_OK || data == null) return;
-        try {
-            android.graphics.Bitmap bmp = decodeScaled(data.getData(), 2400);
-            if (bmp == null) { toast("读不出这张图"); return; }
-            confirmWallpaper(bmp);
-        } catch (Exception e) {
-            toast("取色失败：" + e);
+        // 网页里的 <input type=file>：走完必须回填 fileCallback，否则 WebView 永远等
+        if (requestCode == REQUEST_FILE) {
+            final android.webkit.ValueCallback<android.net.Uri[]> cb = fileCallback;
+            fileCallback = null;
+            if (cb == null) return;
+            android.net.Uri[] uris = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    int n = data.getClipData().getItemCount();
+                    uris = new android.net.Uri[n];
+                    for (int i = 0; i < n; i++) uris[i] = data.getClipData().getItemAt(i).getUri();
+                } else if (data.getData() != null) {
+                    uris = new android.net.Uri[]{data.getData()};
+                }
+            }
+            cb.onReceiveValue(uris);
+            return;
         }
+        // 导入备份
+        if (requestCode == REQUEST_RESTORE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                restoreFrom(data.getData());
+            } else {
+                appendLog("[backup] 取消选择");
+            }
+            return;
+        }
+        if (requestCode != REQ_PICK_IMAGE) return;
+        if (resultCode != RESULT_OK || data == null) {
+            toast("没有选择图片");
+            return;
+        }
+        // 修 5：解码放后台，云端 URI 走网络会卡主线程
+        final android.net.Uri picked = data.getData();
+        new Thread(() -> {
+            android.graphics.Bitmap bmp = null;
+            try {
+                bmp = decodeScaled(picked, 2400);
+            } catch (Exception e) {
+                appendLog("[picked] 解码失败 " + e);
+            }
+            final android.graphics.Bitmap fb = bmp;
+            runOnUiThread(() -> {
+                if (fb == null) { toast("读不出这张图"); return; }
+                confirmWallpaper(fb);
+            });
+        }, "pick-decode").start();
     }
 
     /** 选完图先给一个可裁切的选框，确认了才换壁纸。 */
@@ -1050,9 +1089,12 @@ public class MainActivity extends Activity {
                 .setView(et)
                 .setPositiveButton("保存并重启 dsh", (d, w) -> {
                     try {
+                        String text = et.getText().toString();
                         java.nio.file.Files.write(f.toPath(),
-                                et.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                        toast("已保存，重启后生效");
+                                text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        // dsh 认的是 ~/.dsh/.credentials.yaml，环境变量只能到进程级，未必被用到
+                        syncCredential(text);
+                        toast("已保存，正在重启 dsh");
                         requestRestart("env");
                     } catch (Exception e) {
                         toast("保存失败：" + e);
@@ -1063,6 +1105,35 @@ public class MainActivity extends Activity {
     }
 
     /** 权限中心：三项各一行，点哪行走哪条的跳转。 */
+    /** 把 env.local 里的 DEEPSEEK_API_KEY 同步进 dsh 的凭证文件。 */
+    private void syncCredential(String envText) {
+        try {
+            String key = null;
+            for (String raw : envText.split("\n")) {
+                String line = raw.trim();
+                if (line.startsWith("#")) continue;
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                if ("DEEPSEEK_API_KEY".equals(line.substring(0, eq).trim())) {
+                    key = line.substring(eq + 1).trim();
+                }
+            }
+            if (key == null || key.isEmpty()) {
+                appendLog("[cred] env.local 里没有 DEEPSEEK_API_KEY");
+                return;
+            }
+            java.io.File root = Bootstrap.rootfs(getApplicationContext());
+            java.io.File dir = new java.io.File(root, "root/.dsh");
+            if (!dir.isDirectory() && !dir.mkdirs()) return;
+            java.io.File yml = new java.io.File(dir, ".credentials.yaml");
+            String body = "version: 1\nrefs:\n  DEEPSEEK_API_KEY: " + key + "\n";
+            java.nio.file.Files.write(yml.toPath(), body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            appendLog("[cred] 凭证已写入 " + yml.getAbsolutePath());
+        } catch (Exception e) {
+            appendLog("[cred] 写凭证失败 " + e);
+        }
+    }
+
     private void showPermissionCenter() {
         boolean overlay = ensureOverlayPermission(false);
         boolean notify = android.os.Build.VERSION.SDK_INT < 33
@@ -1469,18 +1540,24 @@ public class MainActivity extends Activity {
             row.addView(tv);
 
             row.setOnClickListener(v -> {
-                // 点回页面上同下标的节点
+                // 按标题文本定位，不再用位置下标：DOM 顺序和会话列表的顺序不一定一致
+                // （选择器会命中工具行，长度过滤和去重也会挪位），用下标会点开别的会话。
                 if (web == null) return;
+                final String want = jsStr(title.trim());
                 web.evaluateJavascript("(function(){try{"
+                        + "var want=" + want + ";"
                         + "var all=document.querySelectorAll('[class*=\"_session\"],[class*=\"_row\"]');"
-                        + "var res=[],seen=[];"
-                        + "for(var i=0;i<all.length;i++){var e=all[i];"
-                        + "var t=(e.innerText||'').replace(/\\s+/g,' ').trim();"
-                        + "if(!t||t.length<1||t.length>60)continue;"
+                        + "var norm=function(e){return (e.innerText||'').replace(/\\s+/g,' ').trim();};"
+                        + "var exact=null,prefix=null;"
+                        + "for(var i=0;i<all.length;i++){var e=all[i];var t=norm(e);"
+                        + "if(!t||t.length>60)continue;"
                         + "if(e.querySelector('[class*=\"_session\"],[class*=\"_row\"]'))continue;"
-                        + "if(seen.indexOf(t)>=0)continue;seen.push(t);res.push(e);}"
-                        + "if(res[" + idx + "]){res[" + idx + "].click();return 'ok';}return 'no';"
-                        + "}catch(e){return 'err';}})()", null);
+                        + "if(t===want){exact=e;break;}"
+                        + "if(!prefix&&want&&t.indexOf(want)===0)prefix=e;}"
+                        + "var hit=exact||prefix;"
+                        + "if(hit){hit.click();return 'ok';}return 'no:'+want;"
+                        + "}catch(e){return 'err:'+e.message;}})()",
+                        value -> appendLog("[sessions] 点击结果 " + value));
                 closeOverlay();
             });
             homeList.addView(row);
@@ -1971,6 +2048,18 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                // 兜底：onPageStarted 的注入常常落在旧文档上被丢弃，这里对已提交的文档再注一次。
+                // 注入脚本内部有 id 守卫（if(!el) / parentNode），重复执行安全。
+                try {
+                    if (isAppUrl(url)) {
+                        view.evaluateJavascript(InjectedCss.js(getFilesDir()), null);
+                        view.evaluateJavascript(paletteJs(), null);
+                        appendLog("[inject] onPageFinished 兜底注入");
+                    }
+                } catch (Exception e) {
+                    appendLog("[inject] 兜底注入失败 " + e);
+                }
+
                 appendLog("[webview] 页面加载完成 " + url.replaceAll("token=[^&]+", "token=***"));
                 checkBody(view, url, 0);
             }
@@ -2115,7 +2204,10 @@ public class MainActivity extends Activity {
         synchronized (restartGate) {
             long now = System.currentTimeMillis();
             if (restarting || now < nextRestartAt) {
-                appendLog("[restart] skip " + why + (restarting ? " (busy)" : " (backoff)"));
+                // 别直接丢弃：dsh 已经死了的时候丢弃这次请求，服务就永远起不来
+                long delay = restarting ? 3_000L : Math.max(1_000L, nextRestartAt - now);
+                appendLog("[restart] 排队 " + why + " " + delay + "ms 后再试");
+                main.postDelayed(() -> requestRestart(why), delay);
                 return;
             }
             if (now - restartWindowStart > 600_000L) {

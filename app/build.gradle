@@ -72,3 +72,17 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+// release 缺 keystore 时 gradle 不报错，产出的是 *-unsigned.apk，装上才炸。
+// 这里提前拦住；CI 没有 keystore，显式 -PfndshAllowUnsigned=true 才放行。
+tasks.matching { it.name == 'assembleRelease' }.configureEach { t ->
+    t.doFirst {
+        def ks = (project.findProperty("fndshStoreFile") ?: "").toString()
+        def ok = ks && project.file(ks).isFile()
+        if (!ok && !project.hasProperty('fndshAllowUnsigned')) {
+            throw new GradleException(
+                "没有可用的签名配置（fndshStoreFile 未设置或文件不存在），release 包会是 unsigned。\n" +
+                "要出可安装的包请配置签名；只做编译校验请加 -PfndshAllowUnsigned=true")
+        }
+    }
+}

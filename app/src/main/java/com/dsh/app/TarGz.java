@@ -23,7 +23,20 @@ public final class TarGz {
     public static int extract(InputStream raw, File root, Progress progress) throws IOException {
         if (!root.isDirectory() && !root.mkdirs()) throw new IOException("无法创建解包目录");
         String rootPath = root.getCanonicalPath();
-        InputStream in = new BufferedInputStream(raw, 1 << 20);
+        // 归档可能是 gzip 也可能是裸 tar（AGP 打包/从 APK 取出两种情况都见过），
+        // 按魔数判断，别靠文件名。前两字节 0x1f 0x8b 就是 gzip。
+        java.io.PushbackInputStream pb = new java.io.PushbackInputStream(
+                new BufferedInputStream(raw, 1 << 20), 2);
+        byte[] magic2 = new byte[2];
+        int got = 0;
+        while (got < 2) {
+            int r = pb.read(magic2, got, 2 - got);
+            if (r <= 0) break;
+            got += r;
+        }
+        if (got > 0) pb.unread(magic2, 0, got);
+        boolean gz = got == 2 && (magic2[0] & 0xff) == 0x1f && (magic2[1] & 0xff) == 0x8b;
+        InputStream in = gz ? new java.util.zip.GZIPInputStream(pb, 1 << 20) : pb;
         byte[] header = new byte[BLOCK];
         String longName = null;
         String longLink = null;
@@ -142,6 +155,9 @@ public final class TarGz {
             if (progress != null && files % 200 == 0) progress.onProgress(name, files);
         }
         in.close();
+        if (files == 0) {
+            throw new IOException("归档里没有可用条目（格式不对？gz=" + gz + "）");
+        }
         return files;
     }
 
