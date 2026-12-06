@@ -767,16 +767,6 @@ App 代码 MIT，见 [LICENSE](LICENSE)
 
 - 里面打包的 npm 包作者，清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 
-## 2.0.0 的变化
+## 版本变化
 
-三轮代码审查之后的收口版本 · 修的多是「编译能过、运行行为错、不报错」那类
-
-- 主题注入改成 `onPageStarted` 抢跑 + `onPageFinished` 兜底 · 之前只在起点注入，样式会被丢弃，表现是刚启动没毛玻璃
-- Java 串里的 `\s` 被 javac 当转义空格 · 注入的正则从 `/\s+/g` 退化成 `/ +/g`
-- `py314` 改按魔数嗅探 gzip · 之前按文件名猜，解出垃圾文件还写完成标记
-- 凭证文件补 `version: 1` · 缺了会让 `credentials` 插件加载失败，连带十一个插件等不到 `connection`
-- 日志跨块解码 · 之前按 8KB 独立解，切在汉字中间就吐 U+FFFD
-- 退避窗口内的重启请求改成排队 · 之前直接丢弃，dsh 退出后没人拉起
-- 看门狗跨 Activity 存活 · 之前渲染进程崩一次就永久消失
-
-签名在 1.9.4 换过 · 旧版本升上来要先卸载
+每个版本改了什么写在 [Releases](https://github.com/Fangnai-byte/FNDSH/releases) 里，README 不再重复
