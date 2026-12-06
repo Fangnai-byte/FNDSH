@@ -20,13 +20,19 @@ android {
         ndk { abiFilters 'arm64-v8a' }
     }
 
+    // 签名材料不进仓库：路径和口令从 gradle.properties 读（本机那份有，CI 那份没有）
+    def ksPath = (findProperty("fndshStoreFile") ?: "").toString()
+    def ksFile = ksPath.isEmpty() ? null : file(ksPath)
+    def hasKeystore = ksFile != null && ksFile.isFile()
+
     signingConfigs {
-        // 本机 ~/.android 不可写，debug keystore 生成不了，直接用我们自己那把
-        localbuild {
-            storeFile file('E:/DeepSeek_Harness/work/dsha/DeepSeekHarness-main/release/DeepSeekHarness-local.keystore')
-            storePassword 'dshabuild'
-            keyAlias 'DeepSeek Harness'
-            keyPassword 'dshabuild'
+        if (hasKeystore) {
+            localbuild {
+                storeFile ksFile
+                storePassword (findProperty("fndshStorePassword") ?: "").toString()
+                keyAlias (findProperty("fndshKeyAlias") ?: "").toString()
+                keyPassword (findProperty("fndshKeyPassword") ?: "").toString()
+            }
         }
     }
 
@@ -40,14 +46,14 @@ android {
     buildTypes {
         debug {
             debuggable true
-            signingConfig signingConfigs.localbuild
+            if (hasKeystore) signingConfig signingConfigs.localbuild
         }
         release {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
 
-            signingConfig signingConfigs.localbuild
+            if (hasKeystore) signingConfig signingConfigs.localbuild
         }
     }
 
