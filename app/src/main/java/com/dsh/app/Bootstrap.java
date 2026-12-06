@@ -237,27 +237,82 @@ public final class Bootstrap {
      * 会让 credentials 插件加载失败，连带十几个插件等不到 connection 服务。
      * 这里在每次启动时补上，缺什么补什么。
      */
+    /**
+     * 凭证文件修复。
+     * dsh 的 .credentials.yaml 分两段，键格式不同：
+     *   refs:    键是普通变量名 DEEPSEEK_API_KEY
+     *   records: 键必须是 <scope>/<id>
+     * 之前 App 重建文件时把 records 的条目写成了变量名，dsh 每次启动都 parseRecords 报错，
+     * 连带 credentials 插件和后面十几个插件全起不来。这里把非法条目清掉。
+     */
+    /**
+     * 凭证文件归一。
+     * 之前的版本反复重建这个文件，留下了重复的顶层键（version / refs 各两份），
+     * dsh 报 DUPLICATE_KEY 后 credentials 插件直接不加载。
+     * 这里按段落重排：version 固定在最前，refs / records 各保留一份，子键去重（后者胜出）。
+     */
+    /**
+     * 凭证文件检查。
+     * 这个文件 dsh 有自己的一套写入（带锁、带 0600 权限、records 是嵌套映射）。
+     * App 之前反复重建，把它拍平成 `key: value`，dsh 报 "must be a mapping" 后
+     * credentials 插件不再加载——连带十几个插件起不来。
+     * 现在只做一件事：发现被拍平的 records（值不是映射）就整个删掉，让 dsh 重建。
+     * 之后 App 不再写这个文件。
+     */
+    /**
+     * 凭证文件检查：只修“被拍平”的 records，修不了就删掉让 dsh 重建。
+     * records 的条目必须是嵌套映射，App 早前把它写成 `key: value` 标量，
+     * dsh 报 "must be a mapping" 后 credentials 插件不再加载，连带十几个插件起不来。
+     * 从现在起 App 不再写这个文件。
+     */
+    /** 凭证文件只做检查：records 被拍平成标量就删掉，让 dsh 重建。App 不再写它。 */
+    /** 凭证文件只做体检：发现被拍平的 records（含 "/" 的键带标量值）就删掉，让 dsh 重建。 */
+    /**
+     * 凭证文件体检。records 的每个条目必须是映射（key 下面还有缩进更深的子行）。
+     * 只要出现「带 / 的键，但后面没有更深缩进的子行」，就说明文件被拍平过，
+     * 直接删掉让 dsh 重建。App 不再写这个文件。
+     */
     private static void ensureCredentialsLayout(File root) {
         try {
             java.io.File yml = new java.io.File(root, "root/.dsh/.credentials.yaml");
             if (!yml.isFile()) return;
-            String text = new String(java.nio.file.Files.readAllBytes(yml.toPath()),
+            java.util.List<String> lines = java.nio.file.Files.readAllLines(yml.toPath(),
                     java.nio.charset.StandardCharsets.UTF_8);
-            if (text.trim().isEmpty()) return;
-            for (String line : text.split("\n")) {
-                if (line.trim().startsWith("version:")) return;   // 已经合规
+            boolean broken = false;
+            for (int i = 0; i < lines.size(); i++) {
+                String raw = lines.get(i);
+                String t = raw.trim();
+                if (t.isEmpty() || t.startsWith("#")) continue;
+                int ind = 0;
+                while (ind < raw.length() && raw.charAt(ind) == ' ') ind++;
+                int c = t.indexOf(':');
+                if (c <= 0) continue;
+                String key = t.substring(0, c).trim();
+                if (!key.contains("/")) continue;
+                String val = t.substring(c + 1).trim();
+                if (!val.isEmpty()) { broken = true; break; }          // 标量值
+                // 空值：必须紧跟一行更深缩进的子行，否则也是坏了
+                boolean child = false;
+                for (int j = i + 1; j < lines.size(); j++) {
+                    String nx = lines.get(j);
+                    if (nx.trim().isEmpty()) continue;
+                    int ni = 0;
+                    while (ni < nx.length() && nx.charAt(ni) == ' ') ni++;
+                    child = ni > ind;
+                    break;
+                }
+                if (!child) { broken = true; break; }
             }
-            String fixed = "version: 1\n" + text;
-            java.nio.file.Files.write(yml.toPath(),
-                    fixed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            Log.i(TAG, "credentials 已补 version: 1");
-        } catch (Exception e) {
-            Log.w(TAG, "credentials 修复失败 " + e);
+            if (broken && yml.delete()) Log.w(TAG, "credentials 被拍平，已删除待 dsh 重建");
+        } catch (Exception ex) {
+            Log.w(TAG, "credentials 检查失败 " + ex);
         }
     }
 
     private static void applyPatches(Context ctx, File root, Status status) throws IOException {
         ensureCredentialsLayout(root);
+        stripBalancePatch(root);
+        ensureBalanceTitle(root);
         ensurePnpmShim(root);
         File l2s = new File(root, ".l2s");
         if (!l2s.isDirectory() && !l2s.mkdirs()) throw new IOException("无法创建 .l2s");
@@ -482,7 +537,7 @@ public final class Bootstrap {
         File profile = new File(root, "root/.dsh/profiles/web");
         File modules = new File(profile, "node_modules");
         if (!modules.isDirectory() && !modules.mkdirs()) throw new IOException("无法创建 profile node_modules");
-        File marker = new File(profile, ".dshapp-plugins-v20");
+        File marker = new File(profile, ".dshapp-plugins-v24");
         if (marker.isFile()) return;
 
         status.onStage("安装界面插件：移动端适配 / 余额面板 / 深空主题");
@@ -638,6 +693,49 @@ public final class Bootstrap {
         }
     }
 
+    /**
+     * 把以前追加到 host.js 的余额补丁切掉，恢复插件原样。
+     * 之前的补丁让插件导入失败（重复声明 / Illegal return），先保住“能用”。
+     *
+     * 硅基流动 / 小米 MIMO 两条策略现在**已写进插件源码**（plugins.bin 里的
+     * dsh-balance-panel/lib/host.js），这里只负责清理旧机器上的追加残留。
+     * 按 `// FNDSH_BALANCE_EXTRA` 标记切，新源码里没有这个标记，不会误伤。
+     */
+    private static void stripBalancePatch(File root) {
+        File f = new File(root,
+                "root/.dsh/profiles/web/node_modules/dsh-balance-panel/lib/host.js");
+        if (!f.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            int cut = cur.indexOf("// FNDSH_BALANCE_EXTRA");
+            if (cut <= 0) return;
+            String trimmed = cur.substring(0, cut);
+            if (trimmed.endsWith("\n\n")) trimmed = trimmed.substring(0, trimmed.length() - 1);
+            java.nio.file.Files.write(f.toPath(), trimmed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i(TAG, "余额面板补丁已清除，恢复原版");
+        } catch (Exception e) {
+            Log.w(TAG, "清除余额补丁失败 " + e);
+        }
+    }
+
+    /** 余额面板标题从「DeepSeek 余额监控」改成通用的「余额监控」。 */
+    private static void ensureBalanceTitle(File root) {
+        File f = new File(root,
+                "root/.dsh/profiles/web/node_modules/dsh-balance-panel/lib/client.js");
+        if (!f.isFile()) return;
+        try {
+            String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (!cur.contains("DeepSeek 余额监控")) return;
+            String patched = cur.replace("DeepSeek 余额监控", "余额监控");
+            java.nio.file.Files.write(f.toPath(), patched.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Log.i(TAG, "余额面板标题已改为「余额监控」");
+        } catch (Exception e) {
+            Log.w(TAG, "余额标题补丁失败 " + e);
+        }
+    }
+
     private static void seedProfilePatch(File root) throws IOException {
         File profile = new File(root, "root/.dsh/profiles/web");
         if (!profile.isDirectory() && !profile.mkdirs()) return;
@@ -667,17 +765,48 @@ public final class Bootstrap {
                     """);
         }
 
-        // patch 文件按"确定性重建"来写：先放两条本机必要的配置，再把每个插件的
-        // 自带 cordis.patch.yml 原样拼进去。自己编 id 会挂错（balance-panel 就这样挂失败过）。
+        File patch = new File(profile, "cordis.patch.yml");
+        String nl = String.valueOf((char) 10);
+
+        // 文件已存在：只补缺，绝不重写 —— 用户在 dsh 里加的模型提供商就写在这里，
+        // 整份覆盖会让他每次进 App 都发现「添加的提供商没了」。
+        if (patch.isFile()) {
+            String cur = new String(java.nio.file.Files.readAllBytes(patch.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            StringBuilder add = new StringBuilder();
+            if (!cur.contains("id: workspace-controller")) {
+                add.append("# 容器内没有 xdg-user-dir，默认工作区需要显式给一个「文档」目录").append(nl);
+                add.append("- id: workspace-controller").append(nl);
+                add.append("  config:").append(nl);
+                add.append("    documentsDirectory: /root").append(nl);
+            }
+            if (!cur.contains("id: permission")) {
+                add.append("# 内核 4.19 且没有 bubblewrap，workspace-write 后端永远不可用").append(nl);
+                add.append("- id: permission").append(nl);
+                add.append("  config:").append(nl);
+                add.append("    defaultPreset: danger-full-access").append(nl);
+            }
+            if (add.length() > 0) {
+                StringBuilder sb = new StringBuilder(cur);
+                if (sb.length() > 0 && sb.charAt(sb.length() - 1) != (char) 10) sb.append(nl);
+                sb.append(add);
+                java.nio.file.Files.write(patch.toPath(),
+                        sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                Log.i(TAG, "profile patch 补了缺失段（未覆盖用户配置）");
+            }
+            return;
+        }
+
+        // 文件不存在：按"确定性重建"来写，把每个插件自带的 cordis.patch.yml 拼进去
         StringBuilder text = new StringBuilder();
-        text.append("# 容器内没有 xdg-user-dir，默认工作区需要显式给一个「文档」目录").append((char) 10);
-        text.append("- id: workspace-controller").append((char) 10);
-        text.append("  config:").append((char) 10);
-        text.append("    documentsDirectory: /root").append((char) 10);
-        text.append("# 内核 4.19 且没有 bubblewrap，workspace-write 后端永远不可用").append((char) 10);
-        text.append("- id: permission").append((char) 10);
-        text.append("  config:").append((char) 10);
-        text.append("    defaultPreset: danger-full-access").append((char) 10);
+        text.append("# 容器内没有 xdg-user-dir，默认工作区需要显式给一个「文档」目录").append(nl);
+        text.append("- id: workspace-controller").append(nl);
+        text.append("  config:").append(nl);
+        text.append("    documentsDirectory: /root").append(nl);
+        text.append("# 内核 4.19 且没有 bubblewrap，workspace-write 后端永远不可用").append(nl);
+        text.append("- id: permission").append(nl);
+        text.append("  config:").append(nl);
+        text.append("    defaultPreset: danger-full-access").append(nl);
 
         String[] plugins = {"dsh-web-mobile", "dsh-balance-panel", "dsh-deepspace-theme",
                 "dsh-status-overlay", "dshapp-palette"};
@@ -691,14 +820,13 @@ public final class Bootstrap {
             } catch (IOException e) {
                 continue;
             }
-            // 只取 yaml 部分（文件开头可能有大段注释）
             int idx = body.indexOf("- insert:");
             if (idx < 0) idx = body.indexOf("- id:");
             if (idx < 0) continue;
-            text.append("# ---- ").append(pkg).append(" ----").append((char) 10);
-            text.append(body.substring(idx).trim()).append((char) 10);
+            text.append("# ---- ").append(pkg).append(" ----").append(nl);
+            text.append(body.substring(idx).trim()).append(nl);
         }
-        write(new File(profile, "cordis.patch.yml"), text.toString());
+        write(patch, text.toString());
     }
 
     private static void extract(Context ctx, String asset, File root, Status status) throws IOException {

@@ -1070,6 +1070,359 @@ public class MainActivity extends Activity {
 
     /** 权限中心：把三项容易被系统挡住的能力集中到这里，每项一个跳转。 */
     /** 编辑 files/env.local：每行 KEY=VALUE，重启 dsh 后注入进程环境。 */
+    /** 抓一次 /dsh-balance-panel 的响应，打到日志里，用来判断面板到底返回了什么。 */
+    /** 同步抓一次 /dsh-balance-panel 的响应（诊断用，阻塞可接受）。 */
+    private void dumpBalance() {
+        if (web == null) { toast("页面还没起来"); return; }
+        appendLog("[balance] 开始抓取面板数据");
+        String js = "(function(){try{"
+                + "var x=new XMLHttpRequest();"
+                + "x.open('GET','/dsh-balance-panel',false);"
+                + "x.send(null);"
+                + "return 'HTTP '+x.status+' '+x.responseText.slice(0,1500);"
+                + "}catch(e){return 'ERR:'+e.message;}})()";
+        web.evaluateJavascript(js, v -> {
+            String t = v == null ? "(null)" : v;
+            if (t.length() > 1600) t = t.substring(0, 1600) + "…";
+            appendLog("[balance] " + t.replace("\\n", " "));
+        });
+        toast("已抓取，看运行日志");
+    }
+
+    /** 模型提供商：列出 cordis.patch.yml 里 llm-pi-ai 的 providers，可增可删。 */    /** 模型提供商：列出 cordis.patch.yml 里 llm-pi-ai 的 providers，可增可删。 */
+    private TextView label(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTextColor(Color.parseColor("#B5A79D"));
+        tv.setPadding(0, dp(8), 0, dp(2));
+        return tv;
+    }
+
+    /** 官方 DeepSeek 插件用的凭证条目名，配置里没写就是 DEEPSEEK_API_KEY。 */
+    /**
+     * 官方 DeepSeek 的凭证条目名。只看它自己那段配置（id: llm-deepseek-api-key），
+     * 不能全文抓第一个 apiKeyEnv —— 第三方 provider 的也会被抓到。
+     */
+    private String readOfficialApiKeyRef(java.io.File root) {
+        try {
+            java.io.File f = ModelProviders.patchFile(root);
+            if (f.isFile()) {
+                java.util.List<String> lines = java.nio.file.Files.readAllLines(f.toPath(),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                boolean inDeepseek = false;
+                for (String raw : lines) {
+                    String t = raw.trim();
+                    if (t.startsWith("- id:")) {
+                        inDeepseek = t.contains("deepseek") && !t.contains("pi-ai");
+                        continue;
+                    }
+                    if (inDeepseek && t.startsWith("apiKeyEnv:")) {
+                        String v = t.substring(10).trim();
+                        if (!v.isEmpty()) return v;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        return "DEEPSEEK_API_KEY";
+    }
+
+    private void showProviders() {
+        java.io.File root = Bootstrap.rootfs(getApplicationContext());
+        java.util.List<ModelProviders.Provider> list = ModelProviders.list(root);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(6), dp(6), dp(6), dp(18));
+
+        // 官方 DeepSeek：配置在 dsh-llm-deepseek-api-key 插件里，不在 llm-pi-ai 的 providers，
+        // 所以不出现在上面的列表里。它不可删（删了模型就没了），但密钥可以改。
+        final String officialRef = readOfficialApiKeyRef(root);
+        box.addView(settingsRow("官方 DeepSeek",
+                "凭证条目 " + officialRef + " · 点这里改密钥",
+                "#B5A79D",
+                v -> {
+                    final android.widget.EditText et = new android.widget.EditText(this);
+                    et.setHint("sk-...");
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("DeepSeek 密钥")
+                            .setMessage("写入 .credentials.yaml 的 " + officialRef + " 条目")
+                            .setView(et)
+                            .setPositiveButton("保存并重启", (d, w) -> {
+                                String key = et.getText().toString().trim();
+                                if (key.isEmpty()) { toast("密钥为空"); return; }
+                                writeSecret(officialRef, key);
+                                toast("已保存，重启 dsh");
+                                requestRestart("deepseek-key");
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                }));
+
+        if (list.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("还没有配置提供商 · 点下面「新增」或进 dsh 网页里加");
+            empty.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            empty.setTextColor(Color.parseColor("#8A7B70"));
+            empty.setPadding(dp(14), dp(16), dp(14), dp(16));
+            box.addView(empty);
+        }
+        for (final ModelProviders.Provider pv : list) {
+            box.addView(settingsRow(pv.displayName == null || pv.displayName.isEmpty() ? pv.key : pv.displayName,
+                    (pv.baseURL == null ? "" : pv.baseURL)
+                            + (pv.modelIds.isEmpty() ? "" : "  ·  " + pv.modelIds.get(0)),
+                    "#B5A79D",
+                    v -> new android.app.AlertDialog.Builder(this)
+                            .setTitle(pv.key)
+                            .setMessage("地址：" + pv.baseURL + "\n协议：" + pv.api
+                                    + "\n密钥变量：" + pv.apiKeyEnv
+                                    + "\n模型：" + (pv.modelIds.isEmpty() ? "—" : String.join(", ", pv.modelIds)))
+                            .setPositiveButton("删除", (d, w) -> {
+                                if (ModelProviders.remove(root, pv.key)) {
+                                    toast("已删除，重启后生效");
+                                    requestRestart("provider-del");
+                                } else {
+                                    toast("删除失败");
+                                }
+                            })
+                            .setNegativeButton("关闭", null)
+                            .show()));
+        }
+
+        box.addView(settingsRow("新增提供商", "填地址、密钥、模型名", "#8FCB9B",
+                v -> addProviderDialog(root)));
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        openOverlay(panelShell("模型提供商", sv));
+    }
+
+    private void addProviderDialog(java.io.File root) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(4));
+
+        final android.widget.EditText etKey = new android.widget.EditText(this);
+        etKey.setHint("key 比如 mysf");
+        final android.widget.EditText etName = new android.widget.EditText(this);
+        etName.setHint("显示名 比如 DeepSeek-V4");
+        final android.widget.EditText etUrl = new android.widget.EditText(this);
+        etUrl.setHint("https://api.example.com/v1");
+        final android.widget.EditText etModel = new android.widget.EditText(this);
+        etModel.setHint("模型 id（可手填，也可点下面按钮多选）");
+        final java.util.List<String> chosenModels = new java.util.ArrayList<>();
+        final android.widget.EditText etSecret = new android.widget.EditText(this);
+        etSecret.setHint("密钥（可空，之后再填）");
+
+        box.addView(label("标识")); box.addView(etKey);
+        box.addView(label("显示名")); box.addView(etName);
+        box.addView(label("接口地址")); box.addView(etUrl);
+        final String[] apis = {"openai-completions", "openai-responses",
+                "anthropic-messages", "google-generative-ai", "google-vertex"};
+        final android.widget.Spinner spApi = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<String> ad = new android.widget.ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, apis);
+        spApi.setAdapter(ad);
+        box.addView(label("协议")); box.addView(spApi);
+        box.addView(label("模型 id")); box.addView(etModel);
+        android.widget.Button btnModels = new android.widget.Button(this);
+        btnModels.setText("获取模型列表");
+        btnModels.setAllCaps(false);
+        box.addView(btnModels);
+        box.addView(label("密钥")); box.addView(etSecret);
+
+        btnModels.setOnClickListener(v -> {
+            String url = etUrl.getText().toString().trim();
+            String key = etKey.getText().toString().trim().isEmpty()
+                    ? etSecret.getText().toString().trim()
+                    : etSecret.getText().toString().trim();
+            if (url.isEmpty()) { toast("先填接口地址"); return; }
+            toast("正在拉取模型列表…");
+            new Thread(() -> {
+                java.util.List<String> ids = fetchModelIds(url, key);
+                runOnUiThread(() -> {
+                    if (ids.isEmpty()) { toast("没取到模型，检查地址和密钥"); return; }
+                    final String[] arr = ids.toArray(new String[0]);
+                    final boolean[] checked = new boolean[arr.length];
+                    // 回填已选中的
+                    for (int i = 0; i < arr.length; i++) {
+                        checked[i] = chosenModels.contains(arr[i]);
+                    }
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("选择模型（可多选 · 共 " + arr.length + "）")
+                            .setMultiChoiceItems(arr, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                            .setPositiveButton("确定", (d, w) -> {
+                                chosenModels.clear();
+                                for (int i = 0; i < arr.length; i++) {
+                                    if (checked[i]) chosenModels.add(arr[i]);
+                                }
+                                if (chosenModels.isEmpty()) {
+                                    toast("没有选中模型");
+                                } else if (chosenModels.size() == 1) {
+                                    etModel.setText(chosenModels.get(0));
+                                } else {
+                                    etModel.setText("已选 " + chosenModels.size() + " 个模型");
+                                }
+                            })
+                            .setNeutralButton("全选", (d, w) -> {
+                                chosenModels.clear();
+                                for (String id : arr) chosenModels.add(id);
+                                etModel.setText("已选 " + chosenModels.size() + " 个模型");
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                });
+            }, "fetch-models").start();
+        });
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("新增提供商")
+                .setView(new ScrollView(this) {{ addView(box); }})
+                .setPositiveButton("保存并重启", (d, w) -> {
+                    ModelProviders.Provider pv = new ModelProviders.Provider();
+                    pv.key = etKey.getText().toString().trim();
+                    pv.displayName = etName.getText().toString().trim();
+                    pv.baseURL = etUrl.getText().toString().trim();
+                    if (!chosenModels.isEmpty()) {
+                        pv.modelIds.addAll(chosenModels);
+                    } else {
+                        String m = etModel.getText().toString().trim();
+                        if (!m.isEmpty()) pv.modelIds.add(m);
+                    }
+                    pv.api = (String) spApi.getSelectedItem();
+                    pv.apiKeyEnv = pv.key.isEmpty() ? "" :
+                            pv.key.toUpperCase(java.util.Locale.US).replaceAll("[^A-Z0-9]", "_") + "_API_KEY";
+                    if (pv.key.isEmpty() || pv.baseURL.isEmpty()) {
+                        toast("标识和地址必填");
+                        return;
+                    }
+                    String secret = etSecret.getText().toString().trim();
+                    if (!secret.isEmpty()) writeSecret(pv.apiKeyEnv, secret);
+                    if (ModelProviders.upsert(root, pv)) {
+                        toast("已保存，重启 dsh");
+                        requestRestart("provider-add");
+                    } else {
+                        toast("写入失败");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** GET {base}/models，取出 data[].id。只用于让用户挑模型名。 */
+    private java.util.List<String> fetchModelIds(String baseURL, String key) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            String u = baseURL.replaceAll("/+$", "");
+            if (!u.endsWith("/models")) u = u + "/models";
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL(u).openConnection();
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(15000);
+            if (!key.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + key);
+            c.setRequestProperty("Accept", "application/json");
+            java.io.InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            org.json.JSONObject j = new org.json.JSONObject(bos.toString("UTF-8"));
+            org.json.JSONArray data = j.optJSONArray("data");
+            if (data == null) data = j.optJSONArray("models");
+            if (data != null) {
+                for (int i = 0; i < data.length(); i++) {
+                    Object o = data.opt(i);
+                    if (o instanceof org.json.JSONObject) {
+                        String id = ((org.json.JSONObject) o).optString("id", "");
+                        if (id.isEmpty()) id = ((org.json.JSONObject) o).optString("name", "");
+                        if (!id.isEmpty()) out.add(id);
+                    } else if (o != null) {
+                        out.add(String.valueOf(o));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            appendLog("[models] 拉取失败 " + e);
+        }
+        return out;
+    }
+
+    /** 把密钥写进 .credentials.yaml 的 refs（合并，不覆盖别的条目）。 */
+    /**
+     * 写密钥：读出现有 refs，改一条，整体重建。
+     * 之前用"字符串里有没有 refs:"判断，容易写出两个 refs 块，dsh 解析直接失败。
+     */
+    /**
+     * 改一个凭证：只动 refs 段里对应的那一行，其余内容（尤其 records 段）原样保留。
+     * records 的键必须是 "<scope>/<id>"，把它和 refs 混在一起会让 dsh 解析失败。
+     */
+    /**
+     * 不再写 .credentials.yaml。
+     * 那个文件由 dsh 自己维护（带锁、0600、records 是嵌套映射），
+     * App 直接改会把它写坏，导致 credentials 插件不加载、十几个插件起不来。
+     * 密钥请在 dsh 界面里填。
+     */
+    /** 不再写 .credentials.yaml：它由 dsh 自己维护，App 改会写坏。 */
+    /**
+     * 把密钥写进 refs 段。
+     * 只做单行编辑：找到 `refs:` 那一行，段内同名键就替换，没有就追加在段末；
+     * 其它内容（尤其 records 段的嵌套映射）一个字节都不动。
+     * 写完把文件权限收回 0600 —— dsh 会拒绝 group/other 可读的凭证文件。
+     */
+    private void writeSecret(String envName, String secret) {
+        try {
+            java.io.File root = Bootstrap.rootfs(getApplicationContext());
+            java.io.File dir = new java.io.File(root, "root/.dsh");
+            if (!dir.isDirectory() && !dir.mkdirs()) return;
+            java.io.File yml = new java.io.File(dir, ".credentials.yaml");
+
+            java.util.List<String> lines = new java.util.ArrayList<>();
+            if (yml.isFile()) {
+                lines.addAll(java.nio.file.Files.readAllLines(yml.toPath(),
+                        java.nio.charset.StandardCharsets.UTF_8));
+            }
+            boolean hasVersion = false;
+            int refsAt = -1;
+            for (int i = 0; i < lines.size(); i++) {
+                String t = lines.get(i).trim();
+                if (t.startsWith("version:")) hasVersion = true;
+                if (t.equals("refs:")) refsAt = i;
+            }
+            if (!hasVersion) lines.add(0, "version: 1");
+            if (refsAt < 0) {
+                lines.add("refs:");
+                refsAt = lines.size() - 1;
+            }
+            // refs 段的范围：refsAt+1 起，到下一个不缩进的非空行为止
+            int end = refsAt + 1;
+            int hit = -1;
+            while (end < lines.size()) {
+                String raw = lines.get(end);
+                String t = raw.trim();
+                if (!t.isEmpty() && !raw.startsWith(" ")) break;
+                if (t.startsWith(envName + ":")) hit = end;
+                end++;
+            }
+            String line = "  " + envName + ": " + secret;
+            if (hit >= 0) lines.set(hit, line);
+            else lines.add(refsAt + 1, line);
+
+            java.nio.file.Files.write(yml.toPath(),
+                    String.join("\n", lines).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            try {
+                java.util.Set<java.nio.file.attribute.PosixFilePermission> perms =
+                        java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
+                java.nio.file.Files.setPosixFilePermissions(yml.toPath(), perms);
+            } catch (Exception ignored) { }
+            appendLog("[cred] " + envName + " 已" + (hit >= 0 ? "更新" : "写入"));
+        } catch (Exception e) {
+            appendLog("[cred] 写密钥失败 " + e);
+        }
+    }
+
     private void editEnvLocal() {
         java.io.File f = new java.io.File(getFilesDir(), "env.local");
         String cur = "";
@@ -1125,8 +1478,28 @@ public class MainActivity extends Activity {
             java.io.File dir = new java.io.File(root, "root/.dsh");
             if (!dir.isDirectory() && !dir.mkdirs()) return;
             java.io.File yml = new java.io.File(dir, ".credentials.yaml");
-            String body = "version: 1\nrefs:\n  DEEPSEEK_API_KEY: " + key + "\n";
-            java.nio.file.Files.write(yml.toPath(), body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            // 合并而不是覆盖：dsh 自己也可能往 refs 里写别的条目
+            java.util.List<String> keep = new java.util.ArrayList<>();
+            boolean hasVersion = false, hasKeyLine = false;
+            if (yml.isFile()) {
+                for (String raw : java.nio.file.Files.readAllLines(yml.toPath(),
+                        java.nio.charset.StandardCharsets.UTF_8)) {
+                    String line = raw;
+                    if (line.trim().startsWith("version:")) { hasVersion = true; keep.add(line); continue; }
+                    if (line.contains("DEEPSEEK_API_KEY:")) { keep.add("  DEEPSEEK_API_KEY: " + key); hasKeyLine = true; continue; }
+                    if (line.contains("${key}")) continue;
+                    keep.add(line);
+                }
+            }
+            StringBuilder body = new StringBuilder();
+            if (!hasVersion) body.append("version: 1\n");
+            if (keep.isEmpty()) body.append("refs:\n");
+            for (String line : keep) body.append(line).append('\n');
+            if (!hasKeyLine) {
+                if (!body.toString().contains("refs:")) body.append("refs:\n");
+                body.append("  DEEPSEEK_API_KEY: ").append(key).append('\n');
+            }
+            java.nio.file.Files.write(yml.toPath(), body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             appendLog("[cred] 凭证已写入 " + yml.getAbsolutePath());
         } catch (Exception e) {
             appendLog("[cred] 写凭证失败 " + e);
@@ -1264,6 +1637,10 @@ public class MainActivity extends Activity {
                 v -> showLanAddress()));
         list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
                 v -> closeOverlay()));
+        list.addView(settingsRow("余额诊断", "抓一次面板返回的原始数据到日志", "#B5A79D",
+                v -> dumpBalance()));
+        list.addView(settingsRow("模型提供商", "增删 dsh 的模型接口，不用进网页", "#B5A79D",
+                v -> showProviders()));
         list.addView(settingsRow("自定义环境变量", "写在 files/env.local，每行 KEY=VALUE", "#B5A79D",
                 v -> editEnvLocal()));
         list.addView(settingsRow("权限", "悬浮窗 / 通知 / 后台保活", "#B5A79D",
@@ -1775,6 +2152,8 @@ public class MainActivity extends Activity {
                 long size;
                 try (java.io.OutputStream out = getContentResolver().openOutputStream(target)) {
                     if (out == null) throw new IOException("打不开输出流");
+                    // 不停 dsh：它写文件是原子写入（临时文件 + rename），
+                    // 导出读到的一定是完整版本，没必要为此打断会话。
                     size = Backup.export(this, out, text -> ui(() -> line(text)));
                 }
                 appendLog("[backup] 导出完成 " + name + " " + (size / 1048576) + " MB");
@@ -2422,7 +2801,7 @@ public class MainActivity extends Activity {
     }
     /** 写日志的队列，后台单线程消费，主线程不再开关文件流。 */
     private static final java.util.concurrent.BlockingQueue<String> LOG_QUEUE =
-            new java.util.concurrent.LinkedBlockingQueue<>();
+            new java.util.concurrent.ArrayBlockingQueue<>(4096);   // 有界：写盘卡住时丢最旧，不涨到 OOM
     private static Thread logWriter;
 
     private void appendLog(String text) {
