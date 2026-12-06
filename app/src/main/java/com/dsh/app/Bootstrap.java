@@ -278,6 +278,17 @@ public final class Bootstrap {
             if (!yml.isFile()) return;
             java.util.List<String> lines = java.nio.file.Files.readAllLines(yml.toPath(),
                     java.nio.charset.StandardCharsets.UTF_8);
+            // 首行必须是 version: 1，缺了 dsh 直接拒绝加载
+            boolean hasVer = false;
+            for (String ln : lines) {
+                if (ln.trim().startsWith("version:")) { hasVer = true; break; }
+            }
+            if (!hasVer) {
+                lines.add(0, "version: 1");
+                java.nio.file.Files.write(yml.toPath(),
+                        String.join("\n", lines).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                Log.i(TAG, "credentials 补了 version: 1");
+            }
             boolean broken = false;
             for (int i = 0; i < lines.size(); i++) {
                 String raw = lines.get(i);
@@ -709,7 +720,7 @@ public final class Bootstrap {
             String cur = new String(java.nio.file.Files.readAllBytes(f.toPath()),
                     java.nio.charset.StandardCharsets.UTF_8);
             int cut = cur.indexOf("// FNDSH_BALANCE_EXTRA");
-            if (cut <= 0) return;
+            if (cut < 0) return;
             String trimmed = cur.substring(0, cut);
             if (trimmed.endsWith("\n\n")) trimmed = trimmed.substring(0, trimmed.length() - 1);
             java.nio.file.Files.write(f.toPath(), trimmed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -719,7 +730,7 @@ public final class Bootstrap {
         }
     }
 
-    /** 余额面板标题从「DeepSeek 余额监控」改成通用的「余额监控」。 */
+    /** 遗留：只清理旧版本里的「DeepSeek 余额监控」标题，当前插件包已是「余额监控」，恒为 no-op。 */
     private static void ensureBalanceTitle(File root) {
         File f = new File(root,
                 "root/.dsh/profiles/web/node_modules/dsh-balance-panel/lib/client.js");

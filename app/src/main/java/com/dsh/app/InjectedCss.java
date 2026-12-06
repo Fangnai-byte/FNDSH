@@ -211,6 +211,64 @@ final class InjectedCss {
                 .append("ins(0);")
                 .append("el.textContent=`").append(style).append("`;")
                 .append("}catch(e){console.error('dshapp-patch',e);}})();");
+        // 6) 题干被行内 display:none 藏起来（实测 computed display=none、boxes=0）：
+        //    只有行内 important 能压过行内样式
+        if (on(cfgDir, "css")) sb.append(";(function(){try{")
+                .append("if(window.__fndshTitle)return;window.__fndshTitle=true;")
+                .append("function fix(){")
+                .append("var n=document.querySelectorAll('[data-question-key] h2[class*=\"_title\"]');")
+                .append("for(var i=0;i<n.length;i++){var el=n[i];")
+                .append("if(getComputedStyle(el).display==='none'){")
+                .append("el.style.setProperty('display','block','important');")
+                .append("el.style.setProperty('overflow','visible','important');")
+                .append("}")
+                .append("var LH=parseFloat(getComputedStyle(el).lineHeight)||17;")
+                .append("if(el.getAttribute('data-fndsh-open')!=='1'&&el.scrollHeight>LH*6+4){el.setAttribute('data-fndsh-clamped','1');el.style.setProperty('max-height',(LH*6+4)+'px','important');el.style.setProperty('overflow','hidden','important');")
+                .append("var card=el.closest('[data-question-key]');")
+                .append("if(card&&!card.querySelector('[data-fndsh-more]')){")
+                .append("var b=document.createElement('div');b.setAttribute('data-fndsh-more','1');b.textContent='展开';")
+                .append("b.style.cssText='cursor:pointer;font-size:12px;opacity:.8;margin:2px 0 4px;user-select:none;';")
+                .append("b.onclick=function(){if(el.getAttribute('data-fndsh-open')==='1'){el.setAttribute('data-fndsh-open','0');el.style.setProperty('max-height',(LH*6+4)+'px','important');el.style.setProperty('overflow','hidden','important');b.textContent='展开';}")
+                .append("else{el.setAttribute('data-fndsh-open','1');el.style.setProperty('max-height','none','important');el.style.setProperty('overflow','visible','important');b.textContent='收起';}};")
+                .append("var host=el.closest('header')||el.parentNode;if(!host||!host.parentNode)continue;")
+                .append("host.parentNode.insertBefore(b,host.nextSibling);}}else if(el.getAttribute('data-fndsh-clamped')){")
+                .append("if(el.getAttribute('data-fndsh-open')!=='1'){el.style.setProperty('max-height',(LH*6+4)+'px','important');el.style.setProperty('overflow','hidden','important');}}")
+                .append("var eb=el.parentElement&&el.parentElement.querySelector('[class*=\"_eyebrow\"]');")
+                .append("if(eb){eb.style.setProperty('flex','0 0 auto','important');")
+                .append("eb.style.setProperty('white-space','nowrap','important');")
+                .append("eb.style.setProperty('width','auto','important');}")
+                .append("var hb=el.parentElement;")
+                .append("if(hb){hb.style.setProperty('flex','1 1 auto','important');hb.style.setProperty('min-width','0','important');}")
+                .append("if(!el.getAttribute('data-fndsh-fixed')){el.setAttribute('data-fndsh-fixed','1');if(!window.__fndshLogN)window.__fndshLogN=0;if(window.__fndshLogN<3){window.__fndshLogN++;console.log('[FNDSH_TITLE_UNHIDE] fixed',el.textContent.length);}}}")
+                .append("}")
+                .append("fix();setInterval(function(){if(!document.hidden)fix();},3000);")
+                .append("}catch(e){}})();");
+        // 5) 问卷题干被压成 0 高（实测 Mbwy4a_title t=50 h=0）：强制给它高度
+        if (on(cfgDir, "css")) sb.append(";(function(){try{")
+                .append("var id='dshapp-qtitle-css';var el=document.getElementById(id);")
+                .append("if(!el){el=document.createElement('style');el.id=id;(document.head||document.documentElement).appendChild(el);}")
+                .append("el.textContent='[data-question-key] [class*=\"_title\"]{display:block!important;height:auto!important;min-height:1.4em!important;max-height:none!important;overflow:visible!important;flex:0 0 auto!important;}'")
+                .append("+'[data-question-key] [class*=\"_title\"] *{height:auto!important;max-height:none!important;overflow:visible!important;}';")
+                .append("}catch(e){}})();");
+        // 4) 问卷卡片在窄屏下内容被压扁/裁掉：放宽高度、允许换行（PC 宽屏正常，手机不正常）
+        if (on(cfgDir, "css")) sb.append(";(function(){try{")
+                .append("var id='dshapp-qcard-css';var el=document.getElementById(id);")
+                .append("if(!el){el=document.createElement('style');el.id=id;(document.head||document.documentElement).appendChild(el);}")
+                .append("el.textContent='.dshapp-qcard{height:auto!important;max-height:70vh!important;overflow:auto!important;}'")
+                .append("+'.dshapp-qcard *{white-space:normal!important;word-break:break-word!important;}'")
+                .append("+'.dshapp-qcard [class*=\"question\"],.dshapp-qcard [class*=\"Question\"]{height:auto!important;max-height:none!important;overflow:visible!important;display:block!important;}'")
+                .append("+'.dshapp-qcard p,.dshapp-qcard div{height:auto!important;max-height:none!important;}'")
+                .append("+'[data-question-key] h2[class*=\"_title\"]{display:block!important;height:auto!important;min-height:1.4em!important;max-height:none!important;overflow:visible!important;width:100%!important;min-width:0!important;flex:1 1 auto!important;writing-mode:horizontal-tb!important;word-break:break-word!important;white-space:pre-wrap!important;position:static!important;}';")
+                .append("}catch(e){}})();");
+        // 3) 问卷/表单卡片：玻璃层不套它，文字单独给一个可读色，
+        //    否则会被统一的文字色刷成和卡片底色一样
+        if (on(cfgDir, "css")) sb.append(";(function(){try{")
+                .append("var id='dshapp-card-css';var el=document.getElementById(id);")
+                .append("if(!el){el=document.createElement('style');el.id=id;(document.head||document.documentElement).appendChild(el);}")
+                .append("el.textContent='.dshapp-card,.dshapp-card *{color:var(--fndsh-bodytext,#EDE6E0)!important;}'")
+                .append("+'.dshapp-card textarea,.dshapp-card input{color:var(--fndsh-bodytext,#EDE6E0)!important;caret-color:#F7C9D8!important;}'")
+                .append("+'.dshapp-card ::placeholder{color:var(--fndsh-placeholder,#8A7B70)!important;}';")
+                .append("}catch(e){}})();");
 
         // 2) 每条消息玻璃：即时标记 + 高度过滤
         if (on(cfgDir, "mark")) sb.append(";(function(){")
@@ -225,7 +283,9 @@ final class InjectedCss {
                 .append("if(el.offsetHeight<2){skipped++;return;}")
                 .append("if(!el.innerText||!el.innerText.trim()){skipped++;return;}")
                 .append("if(el.offsetHeight>window.innerHeight*8){skipped++;return;}")   // 只有极端长的块才跳过
-                .append("if(el.querySelector('[class*=\"_userRow\"]')){skipped++;return;}")   // 用户消息不要玻璃                                                            // 只排除真正隐藏的
+                .append("if(el.querySelector('[class*=\"_userRow\"]')){skipped++;return;}")   // 用户消息不要玻璃
+                // 带输入控件的块（提问卡片、表单）不是消息气泡：套上玻璃会把文字压在同色底上
+                .append("if(el.querySelector('textarea,input,select')){el.classList.add('dshapp-card');el.classList.add('dshapp-qcard');skipped++;return;}")   // 用户消息不要玻璃                                                            // 只排除真正隐藏的
 
                 .append("el.classList.add('dshapp-msg');}")
                 .append("function tagAdded(root){tag(root);")
@@ -254,7 +314,7 @@ final class InjectedCss {
                 .append("for(var i=0;i<els.length;i++){var e=els[i];")
                 .append("if(!e.classList.contains('dshapp-glass'))e.classList.add('dshapp-glass');}")
                 .append("}catch(e){}}")
-                .append("tagSidebar();setInterval(tagSidebar,1500);")
+                .append("tagSidebar();setInterval(function(){if(!document.hidden)tagSidebar();},2000);")
                 .append("})();");
 
         // 3.5) 右侧面板毛玻璃：dsh 用内联样式覆盖了 CSS，必须用 JS 写内联 !important
@@ -278,7 +338,7 @@ final class InjectedCss {
                 .append("if(d.parentElement!==h)h.insertBefore(d,h.firstChild);")
                 .append("return d;}")
                 .append("function panelOpen(){")
-                .append("try{return (document.body.innerText||'').indexOf('工作区文件')>=0;}catch(e){return false;}}")
+                .append("try{return !!document.querySelector('[class*=\"orkspaceFiles\"],[class*=\"workspace-file\"]');}catch(e){return false;}}")
                 .append("var lastOn=null;")
                 .append("function styleGuide(){try{")
                 .append("var h=hostEl();if(!h)return;")
@@ -290,7 +350,7 @@ final class InjectedCss {
                 .append("var dd=d;setTimeout(function(){dd.style.transition='opacity 140ms ease';},60);return;}")
                 .append("if(on!==lastOn){lastOn=on;d.style.opacity=on?'1':'0';}")
                 .append("}catch(e){}}")
-                .append("styleGuide();setInterval(styleGuide,400);")
+                .append("styleGuide();setInterval(function(){if(!document.hidden)styleGuide();},1500);")
                 .append("})();");
 
         // 3.6) 复制垫片：只在 writeText 失败时降级，绝不覆写全局 execCommand（会卡死页面）

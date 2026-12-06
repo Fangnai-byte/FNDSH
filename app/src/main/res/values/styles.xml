@@ -11,7 +11,10 @@
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#140F0C</item>
         <item name="android:colorAccent">#F2A6BE</item>
-        <item name="android:statusBarColor">#140F0C</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">#140F0C</item>
     </style>
 </resources>

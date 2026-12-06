@@ -287,6 +287,31 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         overlayHost.bringToFront();   // 覆盖层永远在启动页之上
 
+        // 让内容画到状态栏下面：否则状态栏那块永远是主题的黑底，换壁纸也不变
+        getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {
+                c.setSystemBarsAppearance(android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+            }
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+        }
+        // edge-to-edge 后键盘不会自动顶起布局，自己按 ime 高度补底部内边距
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()
+                                | android.view.WindowInsets.Type.ime());
+                v.setPadding(0, 0, 0, bars.bottom);
+                return insets;
+            });
+        }
         setContentView(root);
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // 这里原来每次启动都 clearCache(true)：换壁纸确实需要清，但每次启动清会把
@@ -1070,6 +1095,34 @@ public class MainActivity extends Activity {
 
     /** 权限中心：把三项容易被系统挡住的能力集中到这里，每项一个跳转。 */
     /** 编辑 files/env.local：每行 KEY=VALUE，重启 dsh 后注入进程环境。 */
+    /** 问卷题干诊断：沿祖先链输出高度/display/注入样式/命中规则。 */
+    private void dumpQuestion() {
+        if (web == null) { toast("页面还没起来"); return; }
+        appendLog("[qcard] 扫描题干祖先链");
+        String js = "(function(){try{"
+                + "var card=document.querySelector('[data-question-key]');"
+                + "var el=card&&card.querySelector('[class*=\"_title\"]');"
+                + "if(!el)return 'NO_TITLE';"
+                + "var rows=[];var n=el;"
+                + "for(var i=0;n&&i<6;i++,n=n.parentElement){var cs=getComputedStyle(n);var r=n.getBoundingClientRect();"
+                + "rows.push({i:i,tag:n.tagName,c:String(n.className).slice(0,32),h:Math.round(r.height),"
+                + "d:cs.display,ht:cs.height,mh:cs.minHeight,xh:cs.maxHeight,lh:cs.lineHeight,fs:cs.fontSize,"
+                + "ov:cs.overflow,fx:cs.flex,pos:cs.position,cont:cs.contain,boxes:n.getClientRects().length});}"
+                + "var inj=!!document.getElementById('dshapp-qtitle-css');"
+                + "var rules=[];"
+                + "try{var sh=document.styleSheets;for(var s2=0;s2<sh.length;s2++){var rs=null;"
+                + "try{rs=sh[s2].cssRules;}catch(e){continue;}if(!rs)continue;"
+                + "for(var k=0;k<rs.length;k++){var t=rs[k].cssText||'';if(t.indexOf('_title')>=0)rules.push(t.slice(0,120));}}}catch(e){}"
+                + "return JSON.stringify({inj:inj,rules:rules.slice(0,6),chain:rows});"
+                + "}catch(e){return 'ERR:'+e.message;}})()";
+        web.evaluateJavascript(js, v -> {
+            String t = v == null ? "null" : v;
+            if (t.length() > 2500) t = t.substring(0, 2500) + "…";
+            appendLog("[qcard] " + t.replace("\\n", " "));
+        });
+        toast("已扫描，看运行日志");
+    }
+
     /** 抓一次 /dsh-balance-panel 的响应，打到日志里，用来判断面板到底返回了什么。 */
     /** 同步抓一次 /dsh-balance-panel 的响应（诊断用，阻塞可接受）。 */
     private void dumpBalance() {
@@ -1364,7 +1417,10 @@ public class MainActivity extends Activity {
      * App 直接改会把它写坏，导致 credentials 插件不加载、十几个插件起不来。
      * 密钥请在 dsh 界面里填。
      */
-    /** 不再写 .credentials.yaml：它由 dsh 自己维护，App 改会写坏。 */
+    /**
+     * 改写 .credentials.yaml 的一个 refs 条目。
+     * 写之前先停 dsh —— 它自己也在写这个文件，并发会写出半截 records。
+     */
     /**
      * 把密钥写进 refs 段。
      * 只做单行编辑：找到 `refs:` 那一行，段内同名键就替换，没有就追加在段末；
@@ -1373,6 +1429,10 @@ public class MainActivity extends Activity {
      */
     private void writeSecret(String envName, String secret) {
         try {
+            // dsh 自己也在写这个文件，先停一下再改，避免半截状态
+            try {
+                if (dsh != null && dsh.isRunning()) dsh.stopAndWait(8000);
+            } catch (Exception ignored) { }
             java.io.File root = Bootstrap.rootfs(getApplicationContext());
             java.io.File dir = new java.io.File(root, "root/.dsh");
             if (!dir.isDirectory() && !dir.mkdirs()) return;
@@ -1637,6 +1697,8 @@ public class MainActivity extends Activity {
                 v -> showLanAddress()));
         list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
                 v -> closeOverlay()));
+        list.addView(settingsRow("提问诊断", "跑一次问句元素样式检查，结果进日志", "#B5A79D",
+                v -> dumpQuestion()));
         list.addView(settingsRow("余额诊断", "抓一次面板返回的原始数据到日志", "#B5A79D",
                 v -> dumpBalance()));
         list.addView(settingsRow("模型提供商", "增删 dsh 的模型接口，不用进网页", "#B5A79D",
@@ -1694,8 +1756,18 @@ public class MainActivity extends Activity {
     }
 
     /** 打开一个覆盖层面板（带返回按钮）。 */
+    private int overlayTopInset() {
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        return id > 0 ? getResources().getDimensionPixelSize(id) : dp(28);
+    }
+
     private void openOverlay(View panel) {
         if (overlayHost == null) return;
+        // edge-to-edge 后头部会被状态栏遮住，返回键点不到：给面板加顶部内边距
+        if (panel != null) {
+            panel.setPadding(panel.getPaddingLeft(), overlayTopInset(),
+                    panel.getPaddingRight(), panel.getPaddingBottom());
+        }
         // 只把面板提到最上层；不要动启动页——启动页一旦被收掉，
         // 返回时 dsh 还没就绪就是一片黑屏
         overlayHost.bringToFront();
