@@ -44,10 +44,13 @@ public final class OverlayWindow {
     private final FrameLayout host;
 
     private boolean attached;
-    private boolean running;          // 正在生成（还没 done）
+    private boolean running;
+    private boolean detaching;          // 正在淡出，等 remove 完成再重新挂
+    private String pendingText;         // 淡出期间收到的最新内容          // 正在生成（还没 done）
     private Runnable onStop;          // 点胶囊时回调，交给 MainActivity 发取消请求
     private boolean expanded;
     private ObjectAnimator breathe;
+    private ValueAnimator shrink;
 
     private final Runnable hideTask = this::hide;
     private final Runnable collapseTask = this::collapse;
@@ -122,6 +125,7 @@ public final class OverlayWindow {
         final String fresh = text == null ? "" : text.trim();
         if (fresh.isEmpty()) return false;
         main.post(() -> {
+            if (detaching) { pendingText = fresh; return; }
             String line = fresh;
             if (line.length() > MAX_CHARS) line = "…" + line.substring(line.length() - MAX_CHARS);
             label.setText(line.replace('\n', ' '));
@@ -165,12 +169,20 @@ public final class OverlayWindow {
             main.removeCallbacks(collapseTask);
             main.removeCallbacks(hideTask);
             if (breathe != null) { breathe.cancel(); breathe = null; }
+            if (shrink != null) { shrink.cancel(); shrink = null; }
             if (!attached) return;
+            detaching = true;
             host.animate().alpha(0f).setDuration(160).withEndAction(() -> {
                 try {
                     windowManager.removeView(host);
                 } catch (Exception e) {
                     Log.w(TAG, "移除悬浮岛失败: " + e);
+                }
+                detaching = false;
+                if (pendingText != null) {
+                    String keep = pendingText;
+                    pendingText = null;
+                    show(null, keep);      // 淡出期间漏掉的那条补上
                 }
             }).start();
             attached = false;
@@ -198,7 +210,9 @@ public final class OverlayWindow {
         expanded = false;
         startBreathe(false);
         int target = dp(74);
+        if (shrink != null) { shrink.cancel(); }
         ValueAnimator anim = ValueAnimator.ofInt(pill.getWidth() <= 0 ? dp(180) : pill.getWidth(), target);
+        shrink = anim;
         anim.setDuration(180);
         anim.setInterpolator(new DecelerateInterpolator());
         anim.addUpdateListener(a -> {

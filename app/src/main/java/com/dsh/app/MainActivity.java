@@ -68,14 +68,14 @@ public class MainActivity extends Activity {
 
     /** dsh 当前的地址。绑定局域网后 127.0.0.1 不再可用，所有 URL 都要跟着走。 */
     private String baseUrl() {
-        return "http://" + bindHost + ":3080";
+        return "http://" + bindHost + ":" + Dsh.PORT;
     }
 
     private boolean isAppUrl(String url) {
         if (url == null) return false;
         return url.startsWith(baseUrl() + "/")
-                || url.startsWith("http://127.0.0.1:3080/")
-                || url.startsWith("http://localhost:3080/");
+                || url.startsWith("http://127.0.0.1:" + Dsh.PORT + "/")
+                || url.startsWith("http://localhost:" + Dsh.PORT + "/");
     }
     private volatile boolean resumeCheckPending;
     private volatile long bootStartedAt;
@@ -109,7 +109,7 @@ public class MainActivity extends Activity {
         logFile = new File(getFilesDir(), "dsh-web.log");     // dsh 的 stdout（只读）
         appLogFile = new File(getFilesDir(), "app.log");      // App 自己的诊断日志（只写）
 
-        android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+        android.webkit.WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         bindHost = getPreferences(MODE_PRIVATE).getString("bindHost", "127.0.0.1");
 
         FrameLayout root = new FrameLayout(this);
@@ -289,16 +289,20 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        // 主题静态资源带 max-age=3600，换了图不换名会一直吃缓存，这里每次启动清一遍
-        try {
-            web.clearCache(true);
-        } catch (Exception ignored) {
-        }
+        // 这里原来每次启动都 clearCache(true)：换壁纸确实需要清，但每次启动清会把
+        // WebView 的缓存存储一起清掉，前端存在里面的东西（比如模型提供商设置）会跟着没。
+        // 现在只在换壁纸时清，启动不动。
         configureWeb();
         setExpanded(false);   // 默认只留一条状态栏，需要时点开看日志
 
         applyPaletteFromDebugImage();
         BridgeServer.wallpaperDir = getFilesDir();
+        // Android 13 起通知要运行时申请，不申请的话系统里会显示「未请求任何权限」
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 0x61);
+        }
         overlayWindow = new OverlayWindow(this);
         overlayWindow.setOnStop(() -> cancelCurrentTurn());
         startBridge();
@@ -535,6 +539,9 @@ public class MainActivity extends Activity {
         for (char c : v.toCharArray()) {
             if (c == '"' || c == '\\') b.append('\\').append(c);
             else if (c == 10) b.append("\\n");
+            else if (c == 13) b.append("\\r");
+            else if (c == '\u2028') b.append("\\u2028");
+            else if (c == '\u2029') b.append("\\u2029");
             else b.append(c);
         }
         return b.append('"').toString();
@@ -627,7 +634,9 @@ public class MainActivity extends Activity {
      */
     private void cancelCurrentTurn() {
         final String shortId = overlayOwner == null ? "" : overlayOwner;
-        if (web == null) return;
+        if (shortId.isEmpty()) { appendLog("[cancel] 无归属会话，跳过"); return; }
+        final WebView w = web;
+        if (w == null) return;
         new Thread(() -> {
             String js;
             try (java.io.InputStream in = getAssets().open("cancel-turn.js")) {
@@ -640,9 +649,65 @@ public class MainActivity extends Activity {
                 appendLog("[cancel] 读取脚本失败 " + e);
                 return;
             }
-            final String script = "window.__fndshCancelId='" + shortId + "';" + js;
-            runOnUiThread(() -> web.evaluateJavascript(script, null));
+            final String script = "window.__fndshCancelId=" + jsStr(shortId) + ";" + js;
+            runOnUiThread(() -> {
+                if (w.getParent() == null) return;
+                w.evaluateJavascript(script, null);
+            });
             appendLog("[cancel] 开始取消 shortId=" + shortId);
+        }).start();
+    }
+
+    /** 查 GitHub Releases 最新版，比版本号。 */
+    private void checkUpdate() {
+        toast("正在检查…");
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL("https://api.github.com/repos/Fangnai-byte/FNDSH/releases/latest").openConnection();
+                c.setRequestProperty("User-Agent", "fndsh");
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setConnectTimeout(6000);
+                c.setReadTimeout(6000);
+                java.io.InputStream in = c.getInputStream();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                in.close();
+                String json = bos.toString("UTF-8");
+                String tag = "";
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("\"tag_name\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+                if (m.find()) tag = m.group(1);
+                String html = "";
+                java.util.regex.Matcher m2 = java.util.regex.Pattern
+                        .compile("\"html_url\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+                if (m2.find()) html = m2.group(1);
+                final String fTag = tag.replaceFirst("^v", "");
+                final String fHtml = html;
+                runOnUiThread(() -> {
+                    String cur = versionText();
+                    if (fTag.isEmpty()) { toast("查不到最新版本"); return; }
+                    if (fTag.equals(cur)) { toast("已经是最新版本 " + cur); return; }
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("有新版本")
+                            .setMessage("当前 " + cur + "，最新 " + fTag)
+                            .setPositiveButton("去下载", (d, w) -> {
+                                try {
+                                    startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(fHtml.isEmpty()
+                                                    ? "https://github.com/Fangnai-byte/FNDSH/releases" : fHtml)));
+                                } catch (Exception e) {
+                                    toast("打不开浏览器");
+                                }
+                            })
+                            .setNegativeButton("稍后", null)
+                            .show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("检查失败：" + e.getMessage()));
+            }
         }).start();
     }
 
@@ -686,8 +751,8 @@ public class MainActivity extends Activity {
         try {
             java.io.File dir = new java.io.File(getFilesDir(), "wallpapers");
             if (!dir.isDirectory() && !dir.mkdirs()) return;
-            java.io.File dst = new java.io.File(dir,
-                    "wallpaper-" + System.currentTimeMillis() + ".jpg");
+            long ts = System.currentTimeMillis();
+            java.io.File dst = new java.io.File(dir, "wallpaper-" + ts + "-" + (ts % 997) + ".jpg");
             try (java.io.FileInputStream in = new java.io.FileInputStream(themed);
                  java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
                 byte[] buf = new byte[1 << 15];
@@ -818,6 +883,32 @@ public class MainActivity extends Activity {
 
     /** 选完图先给一个可裁切的选框，确认了才换壁纸。 */
     /** 按最长边采样解码，超大图先缩下来。 */
+    /** 按 EXIF 把方向摆正，否则竖拍照片在预览里是横的。 */
+    private android.graphics.Bitmap applyExifRotation(android.net.Uri uri, android.graphics.Bitmap bmp) {
+        if (bmp == null) return null;
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+            android.media.ExifInterface exif = new android.media.ExifInterface(in);
+            int o = exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1);
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            switch (o) {
+                case 6: m.postRotate(90); break;
+                case 3: m.postRotate(180); break;
+                case 8: m.postRotate(270); break;
+                case 2: m.postScale(-1, 1); break;
+                case 5: m.postRotate(90); m.postScale(-1, 1); break;
+                case 7: m.postRotate(270); m.postScale(-1, 1); break;
+                case 4: m.postScale(1, -1); break;
+                default: return bmp;
+            }
+            android.graphics.Bitmap rotated = android.graphics.Bitmap.createBitmap(
+                    bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+            if (rotated != bmp) bmp.recycle();
+            return rotated;
+        } catch (Exception e) {
+            return bmp;
+        }
+    }
+
     private android.graphics.Bitmap decodeScaled(android.net.Uri uri, int maxSide) {
         try {
             android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
@@ -829,9 +920,11 @@ public class MainActivity extends Activity {
             while (Math.max(o.outWidth, o.outHeight) / sample > maxSide) sample *= 2;
             android.graphics.BitmapFactory.Options o2 = new android.graphics.BitmapFactory.Options();
             o2.inSampleSize = sample;
+            android.graphics.Bitmap bmp;
             try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
-                return android.graphics.BitmapFactory.decodeStream(in, null, o2);
+                bmp = android.graphics.BitmapFactory.decodeStream(in, null, o2);
             }
+            return applyExifRotation(uri, bmp);
         } catch (Exception e) {
             appendLog("[palette] 解码失败 " + e);
             return null;
@@ -866,27 +959,43 @@ public class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this)
                 .setTitle("选好要保留的部分")
                 .setView(box)
-                .setPositiveButton("就用这块", (d, wv) -> applyWallpaper(cropView.crop()))
+                .setPositiveButton("就用这块", (d, wv) -> {
+                    // 裁切要 allocate 一张新位图，挪到后台做，避免点下去卡一帧
+                    new Thread(() -> {
+                        android.graphics.Bitmap out = null;
+                        try {
+                            out = cropView.crop();
+                        } catch (Exception e) {
+                            appendLog("[palette] 裁切失败 " + e);
+                        }
+                        if (out != null) applyWallpaper(out);
+                    }).start();
+                })
                 .setNegativeButton("重选", (d, wv) -> pickImageForPalette())
                 .show();
     }
 
     private void applyWallpaper(android.graphics.Bitmap bmp) {
-        try {
-            Palette pal = Palette.fromBitmap(bmp);
-            pal.save(getFilesDir());
-            saveWallpaper(bmp);
-            appendLog("[palette] 取色完成 bg1=" + String.format("%08x", pal.bg1)
-                    + " accent=" + String.format("%08x", pal.accent));
-            toast("壁纸和配色已更新，正在刷新");
-            if (web != null) {
-                web.clearCache(true);
-                web.reload();
+        new Thread(() -> {
+            try {
+                Palette pal = Palette.fromBitmap(bmp);
+                pal.save(getFilesDir());
+                saveWallpaper(bmp);
+                appendLog("[palette] 取色完成 bg1=" + String.format("%08x", pal.bg1)
+                        + " accent=" + String.format("%08x", pal.accent));
+                runOnUiThread(() -> {
+                    toast("壁纸和配色已更新，正在刷新");
+                    if (web != null) {
+                        web.clearCache(true);
+                        web.reload();
+                    }
+                    closeOverlay();
+                });
+            } catch (Exception e) {
+                appendLog("[palette] 失败 " + e);
+                runOnUiThread(() -> toast("取色失败：" + e));
             }
-            closeOverlay();
-        } catch (Exception e) {
-            toast("取色失败：" + e);
-        }
+        }).start();
     }
 
     private void showSettings() {
@@ -907,6 +1016,8 @@ public class MainActivity extends Activity {
                 cur == null ? "选一张照片当背景，配色也跟着变" : "已换过，再选一张可替换",
                 cur == null ? "#B5A79D" : "#8FCB9B",
                 v -> pickImageForPalette()));
+        list.addView(settingsRow("换回上一张壁纸", "历史里最多留 5 张", "#B5A79D",
+                v -> restorePreviousWallpaper()));
         list.addView(settingsRow("局域网地址", "让电脑或平板访问这台手机上的 dsh", "#B5A79D",
                 v -> showLanAddress()));
         list.addView(settingsRow("回到 dsh 界面", "关掉这个面板", "#B5A79D",
@@ -915,6 +1026,8 @@ public class MainActivity extends Activity {
                 v -> showLogPanel()));
         list.addView(settingsRow("开源许可", "第三方组件与许可证", "#B5A79D",
                 v -> showNotices()));
+        list.addView(settingsRow("检查更新", "去 GitHub 看有没有新版本", "#B5A79D",
+                v -> checkUpdate()));
         list.addView(settingsRow("关于 FNDSH", "版本 " + versionText() + " · 本地运行 dsh", "#B5A79D",
                 v -> toast("FNDSH " + versionText() + "\n本地运行 DeepSeek Harness\n所有数据都存在这台手机上")));
 
@@ -1096,41 +1209,48 @@ public class MainActivity extends Activity {
      */
     private void loadSessions() {
         if (web == null || homeList == null) return;
-        // evaluateJavascript 不等 Promise，所以用同步 XHR（WebView 里可用）
+        // 走异步 fetch，结果回调到 fndsh.onSessions，别再阻塞 WebView 主线程
         final String js = "(function(){try{"
                 + "var body=JSON.stringify({type:'client-request',rpcId:'app',"
                 + "method:'session/list',payload:{args:{_request:{}}}});"
-                + "var x=new XMLHttpRequest();"
-                + "x.open('POST','/api/session/list',false);"
-                + "x.setRequestHeader('content-type','application/json');"
-                + "x.send(body);"
-                + "if(x.status!==200)return '[]';"
-                + "var j=JSON.parse(x.responseText);"
+                + "fetch('/api/session/list',{method:'POST',credentials:'include',"
+                + "headers:{'Content-Type':'application/json'},body:body})"
+                + ".then(function(r){return r.json();})"
+                + ".then(function(j){"
                 + "var v=j&&j.result&&j.result.value;"
-                + "if(!v||!v.items)return '[]';"
-                + "var arr=v.items.map(function(it){"
+                + "var items=(v&&v.items)||[];"
+                + "var arr=items.map(function(it){"
                 + "var pv=it.projections&&it.projections.values||{};"
                 + "var t=(pv.title||'').trim()||'(未命名会话)';"
                 + "return {t:t,u:it.updatedAt||0};});"
                 + "arr.sort(function(a,b){return b.u-a.u;});"
-                + "return JSON.stringify(arr.slice(0,50).map(function(o){return o.t;}));"
-                + "}catch(e){return '[]';}})()";
-        web.evaluateJavascript(js, value -> {
-            if (value == null) return;
-            String raw = value;
-            try {
-                if (raw.startsWith("\"")) {
-                    raw = new org.json.JSONTokener(raw).nextValue().toString();
-                }
-                org.json.JSONArray arr = new org.json.JSONArray(raw);
-                ui(() -> renderSessions(arr));
-            } catch (Exception e) {
-                appendLog("[sessions] 解析失败 " + e);
-                ui(() -> renderSessions(new org.json.JSONArray()));
-            }
-        });
+                + "var titles=arr.slice(0,50).map(function(o){return o.t;});"
+                + "if(window.fndsh&&window.fndsh.onSessions){window.fndsh.onSessions(JSON.stringify(titles));}"
+                + "}).catch(function(e){"
+                + "if(window.fndsh&&window.fndsh.onSessions){window.fndsh.onSessions('[]');}"
+                + "});"
+                + "}catch(e){}})();";
+        web.evaluateJavascript(js, null);
     }
 
+    /** 页面回调：把异步取到的会话标题交给原生渲染。 */
+    private void onSessionsFromPage(String rawJson) {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(rawJson);
+            ui(() -> renderSessions(arr));
+        } catch (Exception e) {
+            appendLog("[sessions] 解析失败 " + e);
+            ui(() -> renderSessions(new org.json.JSONArray()));
+        }
+    }
+
+    /** 页面能调到的唯一方法。 */
+    private class SessionBridge {
+        @android.webkit.JavascriptInterface
+        public void onSessions(String json) {
+            onSessionsFromPage(json);
+        }
+    }
 
     private void renderSessions(org.json.JSONArray arr) {
         if (homeList == null) return;
@@ -1263,7 +1383,7 @@ public class MainActivity extends Activity {
             }
             new android.app.AlertDialog.Builder(this)
                     .setTitle("开启局域网访问")
-                    .setMessage("dsh 不允许绑定 0.0.0.0（安全限制），要绑定到具体地址：\n\n" + ip + ":3080\n\n开启后会重启 dsh；手机换网络后地址会变，需要重开一次。")
+                    .setMessage("dsh 不允许绑定 0.0.0.0（安全限制），要绑定到具体地址：\n\n" + ip + ":" + Dsh.PORT + "\n\n开启后会重启 dsh；手机换网络后地址会变，需要重开一次。")
                     .setPositiveButton("绑定并重启", (d, w) -> {
                         bindHost = ip;
                         getPreferences(MODE_PRIVATE).edit().putString("bindHost", ip).apply();
@@ -1280,7 +1400,7 @@ public class MainActivity extends Activity {
                 line("没拿到局域网地址（可能没连 Wi-Fi）");
                 return;
             }
-            lan = "http://" + ip + ":3080/";
+            lan = "http://" + ip + ":" + Dsh.PORT + "/";
         }
         final String shown = lan;
         boolean hasToken = shown.contains("token=");
@@ -1321,7 +1441,7 @@ public class MainActivity extends Activity {
         if (scheme < 0) return null;
         int slash = u.indexOf('/', scheme + 3);
         String tail = slash > 0 ? u.substring(slash) : "/";
-        return "http://" + bindHost + ":3080" + tail;
+        return "http://" + bindHost + ":" + Dsh.PORT + tail;
     }
 
     /** 偏好里存的绑定地址在当前网络下是否还存在；换网后旧 IP 会失效，启动前要校验。 */
@@ -1525,6 +1645,11 @@ public class MainActivity extends Activity {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
+        // 只给页面一个回调口子：异步会话列表
+        try {
+            web.addJavascriptInterface(new SessionBridge(), "fndsh");
+        } catch (Exception ignored) { }
+
         s.setDatabaseEnabled(true);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
@@ -1838,6 +1963,17 @@ public class MainActivity extends Activity {
     private void bootInner() {
         if (bootedOnce) {
             appendLog("[boot] already-booted skip");
+            // Activity 重建（从后台回来）不会再 boot，这里补一次打开，否则会卡在启动页
+            final String u = authUrl;
+            final WebView wv = web;
+            if (u != null && !u.isEmpty() && wv != null) {
+                ui(() -> {
+                    final WebView w2 = web;
+                    if (w2 == null || isDestroyed() || isFinishing()) return;
+                    if (w2.getUrl() == null || w2.getUrl().startsWith("about:")) w2.loadUrl(u);
+                    dismissSplash();
+                });
+            }
             return;
         }
         bootedOnce = true;
@@ -1869,13 +2005,32 @@ public class MainActivity extends Activity {
             // （实测出现过 4278 次重启）。停止与串行化统一由 requestRestart 负责。
             if (dsh.isRunning()) return;
             // 端口被残留进程占着会让新实例直接退出（实测 exit 159），先清掉并等它释放
-            if (portInUse(3080)) {
-                appendLog("[boot] 3080 被占用，清理残留进程");
-                Dsh.killStrays(this);
-                for (int i = 0; i < 25 && portInUse(3080); i++) {
-                    try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+            // 端口被占就往后找：3080..3099 里第一个空着的
+            if (portInUse(Dsh.PORT)) {
+                for (int p = 3081; p <= 3099; p++) {
+                    if (p == 3090) continue;   // 3090 是 bridge 的端口，别抢
+                    if (!portInUse(p)) { Dsh.PORT = p; appendLog("[boot] 3080 被占，改用 " + p); break; }
                 }
-                if (portInUse(3080)) appendLog("[boot] 警告：3080 仍被占用");
+            }
+            if (portInUse(Dsh.PORT)) {
+                appendLog("[boot] " + Dsh.PORT + " 被占用，清理残留进程");
+                // 清两次、最多等 12 秒：第一次可能只是进程还在退出，第二次兜底
+                for (int round = 0; round < 2 && portInUse(Dsh.PORT); round++) {
+                    Dsh.killStrays(this);
+                    for (int i = 0; i < 30 && portInUse(Dsh.PORT); i++) {
+                        try { Thread.sleep(200); } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+                if (portInUse(Dsh.PORT)) {
+                    // 还占着就别硬起：硬起会立刻退出，然后触发重启风暴
+                    appendLog("[boot] " + Dsh.PORT + " 仍被占用，放弃本次启动（避免重启风暴）");
+                    runOnUiThread(() -> line(Dsh.PORT + " 端口被别的进程占着，请强杀后台或重启手机后再打开"));
+                    return;
+                }
+                appendLog("[boot] " + Dsh.PORT + " 已释放，继续启动");
             }
             startWatchdog();
             dsh.start(this, new Dsh.Listener() {
@@ -1902,7 +2057,9 @@ public class MainActivity extends Activity {
                         setExpanded(false);
                         // dsh 打印鉴权链接时插件还没加载完；立刻 load 会让页面在服务端初始化
                         // 过程中发请求（实测会把事件循环卡在 ppoll 上）。给一段预热时间。
-                        web.loadUrl(url);
+                        final WebView wv = web;
+                        if (wv == null || isDestroyed() || isFinishing()) return;
+                        wv.loadUrl(url);
                     });
                 }
 
@@ -2020,7 +2177,7 @@ public class MainActivity extends Activity {
     /** 发一个真实的 HTTP 请求判断服务是否活着（只看 connect 不够：backlog 满时握手也会成功）。 */
     private boolean httpAlive() {
         try (java.net.Socket s = new java.net.Socket()) {
-            s.connect(new java.net.InetSocketAddress(bindHost, 3080), 2000);
+            s.connect(new java.net.InetSocketAddress(bindHost, Dsh.PORT), 2000);
             s.setSoTimeout(3000);
             java.io.OutputStream out = s.getOutputStream();
             out.write(("GET / HTTP/1.1\r\nHost: " + bindHost + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -2172,6 +2329,21 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         appForeground = true;
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            if (overlayWindow != null) overlayWindow.hide();
+        } catch (Exception ignored) { }
+        try {
+            if (bridge != null) bridge.stop();
+        } catch (Exception ignored) { }
+        try {
+            if (rootView != null && web != null) rootView.removeView(web);
+            if (web != null) { web.destroy(); web = null; }
+        } catch (Exception ignored) { }
+        super.onDestroy();
     }
 
     @Override

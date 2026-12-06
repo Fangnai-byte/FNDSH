@@ -343,28 +343,6 @@ final class InjectedCss {
                 .append("return os.apply(this,arguments);};}")
                 .append("})();");
 
-        // 4.6) 文件浏览面板补底：P3OORG_* 这棵子树是透明背景，壁纸直接透上来
-        sb.append(";(function(){")
-                .append("if(true){return;}")
-                .append("var fix=function(){try{")
-                .append("var hosts=document.querySelectorAll('[class*=\"_tabHostBody\"],[class*=\"_tabCell\"]');")
-                .append("for(var i=0;i<hosts.length;i++){var kids=hosts[i].children;")
-                .append("for(var j=0;j<kids.length;j++){var e=kids[j];")
-                .append("var r=e.getBoundingClientRect();if(r.width<200||r.height<150)continue;")
-                .append("if(e.querySelector('[class*=\"_flowItem\"],[class*=\"_composer\"],[class*=\"_markdown\"]'))continue;")
-                .append("var bg=getComputedStyle(e).backgroundColor;")
-                .append("if(bg==='rgba(0, 0, 0, 0)'||bg==='transparent'){")
-                .append("e.style.setProperty('background','rgba(30,21,16,0.92)','important');}}}")
-                .append("}catch(e){}};")
-                .append("fix();setInterval(fix,1500);")
-                .append("var fix=function(){try{")
-                .append("var all=document.querySelectorAll('[class*=\"P3OORG_\"]');")
-                .append("for(var i=0;i<all.length;i++){var e=all[i];")
-                .append("e.style.setProperty('background','rgba(26,18,14,0.94)','important');}")
-                .append("}catch(e){}};")
-                .append("fix();setInterval(fix,1500);")
-                .append("})();\n");
-
         // 5) 打开 dsh 自己的暗色主题开关（body[data-ds-dark-theme]）
         //    卡片/tile 这类表面在浅色主题下是 color-mix(白 50%)，光改 token 改不掉；
         //    挂上这个属性后 dsh 全套暗色规则生效，才和我们的暖色文字对得上。

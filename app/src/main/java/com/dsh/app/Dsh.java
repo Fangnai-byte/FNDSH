@@ -18,6 +18,8 @@ import java.util.regex.Pattern;
  * 只去掉它自己的隔离/迁移绑定。
  */
 public final class Dsh {
+    /** dsh web 监听的端口。3080 被占时会往后找，全流程都用这个值。 */
+    public static volatile int PORT = 3080;
     private static final String TAG = "DSHApp";
     // dsh 打印的是 `dsh web: http://127.0.0.1:<port>/?token=…`。放宽一点：
     // 允许 localhost、中间带路径、后面还有别的参数。
@@ -109,7 +111,7 @@ public final class Dsh {
                 cmd.add("--host");
                 cmd.add(host);
                 cmd.add("--port");
-                cmd.add("3080");
+                cmd.add(String.valueOf(PORT));
             }
         } else if (bare) {
             // 直接给 ProcessBuilder 完整参数（不经 sh，避免 PATH/shim 干扰）
@@ -119,7 +121,7 @@ public final class Dsh {
                 "export DSH_HOME=/root/.dsh && export BROWSER=true && "
                         + "export DSH_PERMISSION_MODE=danger-full-access && export DSH_CONFIRM=0 && "
                         + "export HOME=/root && export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin && "
-                        + "mkdir -p /root/projects && cd /root/projects && exec dsh web --no-open --host " + host + " --port 3080");
+                        + "mkdir -p /root/projects && cd /root/projects && exec dsh web --no-open --host " + host + " --port " + PORT);
         }
 
         ProcessBuilder builder = new ProcessBuilder(cmd);
@@ -435,7 +437,7 @@ public final class Dsh {
         cmd.add("--host");
         cmd.add(host);
         cmd.add("--port");
-        cmd.add("3080");
+        cmd.add(String.valueOf(PORT));
         return cmd;
     }
 
@@ -883,7 +885,7 @@ public final class Dsh {
         while (System.currentTimeMillis() < end) {
             boolean busy;
             try (java.net.Socket s = new java.net.Socket()) {
-                s.connect(new java.net.InetSocketAddress("127.0.0.1", 3080), 400);
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", PORT), 400);
                 busy = true;
             } catch (Exception e) {
                 busy = false;
@@ -892,7 +894,7 @@ public final class Dsh {
             killStrays(null);            // 端口还被占 → 清掉残留 proot/node
             try { Thread.sleep(250); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
         }
-        Log.w(TAG, "stopAndWait: 端口 3080 仍被占用");
+        Log.w(TAG, "stopAndWait: 端口 " + PORT + " 仍被占用");
     }
 
     public synchronized void stop() {

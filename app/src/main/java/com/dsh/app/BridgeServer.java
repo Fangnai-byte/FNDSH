@@ -106,6 +106,12 @@ public final class BridgeServer {
 
         // 壁纸走单独路由：CSS 里 url(...) 带不了自定义头，只能靠回环地址 + 随机名
         if ("/app/wallpaper.jpg".equals(path)) {
+            String t = query.get("t");
+            if (t == null || !token.equals(t)) {   // 必须带 ?t=<bridge token>
+                socket.getOutputStream().write(("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                return;
+            }
             java.io.File wp = new java.io.File(wallpaperDir, "wallpaper.jpg");
             if (!wp.isFile()) {
                 socket.getOutputStream().write(("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
