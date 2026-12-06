@@ -79,23 +79,22 @@ public class MainActivity extends Activity {
     }
     private volatile boolean resumeCheckPending;
     private volatile long bootStartedAt;
-    private volatile boolean watchdogStarted;
-    private volatile Thread watchdogThread;
+    private static volatile boolean watchdogStarted;
+    private static volatile Thread watchdogThread;
     /** 悬浮条当前归属的会话：多个会话同时生成时只让一个占用，避免来回抢。 */
     private volatile String overlayOwner = "";
     private volatile long overlayOwnerAt;
     private static final long OVERLAY_OWNER_TTL = 6_000L;
     private volatile long lastWatchdogRestart;
     private volatile long restartWindowStart;
-    private volatile int restartInWindow;
-    private final Object restartGate = new Object();
+    private static final Object RESTART_GATE = new Object();   // 静态状态必须配静态锁
     private static volatile boolean restarting;
+    private static volatile boolean restartQueued;
     /** 同一进程内只允许真正启动一次；再次启动只能经 requestRestart。 */
     private static volatile boolean bootedOnce;   // 进程级：Activity 重建也不会重置
     private static volatile int bootCount;
     private static long nextRestartAt;
     private static int restartFailCount;
-    private int restartAttempts;
     public static final String EXTRA_RESTART = "restart";
     private OverlayWindow overlayWindow;
     private BridgeServer bridge;
@@ -1585,14 +1584,27 @@ public class MainActivity extends Activity {
         sv.post(() -> sv.fullScroll(View.FOCUS_DOWN));
     }
     /** 读文件尾部若干行。 */
+    /**
+     * 读日志尾部。原来 Files.readAllLines 把整个文件读成 List（最大 4MB）再取尾，
+     * 在 UI 线程上点一次卡一次。改成从文件末尾回读固定字节，再按行切。
+     */
     private String tailFile(java.io.File f, int maxLines) {
         if (f == null || !f.isFile()) return "（还没有日志）";
-        try {
-            java.util.List<String> all = java.nio.file.Files.readAllLines(f.toPath(),
-                    java.nio.charset.StandardCharsets.UTF_8);
-            int from = Math.max(0, all.size() - maxLines);
+        final int window = 256 * 1024;   // 最多回读 256KB，够 400 行
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            long from = Math.max(0, len - window);
+            raf.seek(from);
+            byte[] buf = new byte[(int) (len - from)];
+            raf.readFully(buf);
+            String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            String[] lines = text.split("\n");
+            if (lines.length == 0) return "（日志为空）";
+            // 从文件中间开始时，第一行是半截，跳过它；然后再取尾部 maxLines 行
+            int skip = (from > 0 && lines.length > 1) ? 1 : 0;
+            int startAt = Math.max(skip, lines.length - maxLines);
             StringBuilder sb = new StringBuilder();
-            for (int i = from; i < all.size(); i++) sb.append(all.get(i)).append('\n');
+            for (int i = startAt; i < lines.length; i++) sb.append(lines[i]).append('\n');
             return sb.length() == 0 ? "（日志为空）" : sb.toString();
         } catch (Exception e) {
             return "读取日志失败：" + e;
@@ -2201,31 +2213,56 @@ public class MainActivity extends Activity {
      * 之前有 6 个入口各自 new Thread(boot)，并发时互杀 → 无限重启（实测 4278 次）。
      */
     private void requestRestart(String why) {
-        synchronized (restartGate) {
+        boolean go = false;
+        boolean circuit = false;
+        long delay = 0;
+        String note = null;
+        synchronized (RESTART_GATE) {
             long now = System.currentTimeMillis();
             if (restarting || now < nextRestartAt) {
-                // 别直接丢弃：dsh 已经死了的时候丢弃这次请求，服务就永远起不来
-                long delay = restarting ? 3_000L : Math.max(1_000L, nextRestartAt - now);
-                appendLog("[restart] 排队 " + why + " " + delay + "ms 后再试");
-                main.postDelayed(() -> requestRestart(why), delay);
-                return;
+                if (restartQueued) {
+                    note = "[restart] 已有一条排队，忽略 " + why;
+                    delay = -1;
+                } else {
+                    restartQueued = true;
+                    delay = restarting ? 3_000L : Math.max(1_000L, nextRestartAt - now);
+                    note = "[restart] 排队 " + why + " " + delay + "ms 后再试";
+                }
+            } else {
+                if (now - restartWindowStart > 600_000L) {
+                    restartWindowStart = now;
+                    restartFailCount = 0;
+                }
+                if (++restartFailCount > 6) {
+                    nextRestartAt = now + 600_000L;
+                    circuit = true;
+                } else {
+                    nextRestartAt = Math.max(now + 15_000L,
+                            now + Math.min(5_000L << Math.min(restartFailCount - 1, 6), 300_000L));
+                    restarting = true;
+                    go = true;
+                }
             }
-            if (now - restartWindowStart > 600_000L) {
-                restartWindowStart = now;
-                restartFailCount = 0;
-            }
-            if (++restartFailCount > 6) {
-                nextRestartAt = now + 600_000L;
-                appendLog("[restart] circuit-open 10min");
-                ui(() -> line("连续重启失败，已暂停自动重启。请点菜单里的「重启 dsh」。"));
-                return;
-            }
-            nextRestartAt = Math.max(now + 15_000L,
-                    now + Math.min(5_000L << Math.min(restartFailCount - 1, 6), 300_000L));
-            restarting = true;
-            appendLog("[restart] begin " + why + " #" + restartFailCount);
         }
+        // 锁外再动日志与 UI
+        if (note != null) appendLog(note);
+        if (delay == -1) return;
+        if (delay > 0) {
+            main.postDelayed(() -> {
+                synchronized (RESTART_GATE) { restartQueued = false; }
+                requestRestart(why);
+            }, delay);
+            return;
+        }
+        if (circuit) {
+            appendLog("[restart] circuit-open 10min");
+            ui(() -> line("连续重启失败，已暂停自动重启。请点菜单里的「重启 dsh」。"));
+            return;
+        }
+        if (!go) return;
+        appendLog("[restart] begin " + why + " #" + restartFailCount);
         new Thread(() -> {
+
             try {
                 dsh.stopAndWait(8_000);
                 rotateLogIfHuge();
@@ -2234,7 +2271,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 appendLog("[restart] failed " + e);
             } finally {
-                synchronized (restartGate) { restarting = false; }
+                synchronized (RESTART_GATE) { restarting = false; }
             }
         }, "dsh-restart").start();
     }
@@ -2252,8 +2289,10 @@ public class MainActivity extends Activity {
             if (u == null || u.isEmpty()) {
                 appendLog("[boot] 没有鉴权链接，显式重启一次");
                 requestRestart("reopen");
+                startWatchdog();   // 重建后也要有监护
                 return;
             }
+            startWatchdog();       // 已经起来过：补起监护，否则重建后没人看
             final String uf = u;
             final WebView wv = web;
             if (uf != null && !uf.isEmpty() && wv != null) {
@@ -2339,7 +2378,7 @@ public class MainActivity extends Activity {
                 @Override public void onAuth(String url) {
                     authSeen = true;
                     authUrl = url;
-                    synchronized (restartGate) { restartFailCount = 0; }   // 只清计数，保留退避时间
+                    synchronized (RESTART_GATE) { restartFailCount = 0; }   // 只清计数，保留退避时间
                     startKeepAlive();
                     ui(() -> {
                         line("已拿到鉴权链接，正在打开工作台");
@@ -2405,37 +2444,84 @@ public class MainActivity extends Activity {
         ensureLogWriter();
     }
 
+    private static final String ROTATE_SENTINEL = "\u0000__ROTATE__";
+
     private void ensureLogWriter() {
-        if (logWriter != null) return;
-        logWriter = new Thread(() -> {
-            try (java.io.BufferedWriter w = new java.io.BufferedWriter(
-                    new java.io.OutputStreamWriter(new java.io.FileOutputStream(
-                            appLogFile != null ? appLogFile : logFile, true),
-                            java.nio.charset.StandardCharsets.UTF_8))) {
-                while (true) {
-                    String line = LOG_QUEUE.poll(2, java.util.concurrent.TimeUnit.SECONDS);
-                    if (line == null) {
-                        w.flush();
-                        continue;
+        synchronized (MainActivity.class) {
+            if (logWriter != null && logWriter.isAlive()) return;
+            logWriter = new Thread(() -> {
+                java.io.Writer w = null;
+                try {
+                    while (true) {
+                        String line = LOG_QUEUE.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+                        if (w == null) w = openLogWriter();
+                        if (w == null) {
+                            Thread.sleep(1000);
+                            continue;
+                        }
+                        if (line == null) {
+                            w.flush();
+                            continue;
+                        }
+                        if (ROTATE_SENTINEL.equals(line)) {
+                            // 轮转交给写线程自己做：先关再改名，避免覆盖模式与追加句柄打架
+                            try {
+                                w.close();
+                            } catch (Exception ignored) { }
+                            w = null;
+                            java.io.File f = appLogFile != null ? appLogFile : logFile;
+                            try {
+                                java.io.File old = new java.io.File(f.getAbsolutePath() + ".1");
+                                if (old.exists()) old.delete();
+                                f.renameTo(old);
+                            } catch (Exception ignored) { }
+                            continue;
+                        }
+                        try {
+                            w.write(line);
+                            w.write('\n');
+                            int n = 1;
+                            while (n < 50) {
+                                String more = LOG_QUEUE.poll();
+                                if (more == null || ROTATE_SENTINEL.equals(more)) {
+                                    if (ROTATE_SENTINEL.equals(more)) LOG_QUEUE.offer(more);
+                                    break;
+                                }
+                                w.write(more);
+                                w.write('\n');
+                                n++;
+                            }
+                            w.flush();
+                        } catch (Exception e) {
+                            // 单次写失败不退出线程：关掉重开，继续下一轮
+                            try { w.close(); } catch (Exception ignored) { }
+                            w = null;
+                            Thread.sleep(500);
+                        }
                     }
-                    w.write(line);
-                    w.write('\n');
-                    int n = 1;
-                    while (n < 50) {
-                        String more = LOG_QUEUE.poll();
-                        if (more == null) break;
-                        w.write(more);
-                        w.write('\n');
-                        n++;
-                    }
-                    w.flush();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception ignored) {
+                } finally {
+                    try { if (w != null) w.close(); } catch (Exception ignored) { }
+                    logWriter = null;   // 真退出了才允许重建
                 }
-            } catch (Exception ignored) {
-            }
-        }, "log-writer");
-        logWriter.setDaemon(true);
-        logWriter.start();
+            }, "log-writer");
+            logWriter.setDaemon(true);
+            logWriter.start();
+        }
     }
+
+    private java.io.Writer openLogWriter() {
+        try {
+            java.io.File f = appLogFile != null ? appLogFile : logFile;
+            return new java.io.BufferedWriter(new java.io.OutputStreamWriter(
+                    new java.io.FileOutputStream(f, true), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private void line(String text) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post(() -> line(text));
@@ -2461,10 +2547,9 @@ public class MainActivity extends Activity {
     /** app.log 太大就截断。 */
     private void rotateLogIfHuge() {
         try {
-            if (appLogFile != null && appLogFile.length() > 4L * 1024 * 1024) {
-                try (FileOutputStream fos = new FileOutputStream(appLogFile, false)) {
-                    fos.write("[log rotated]\n".getBytes(StandardCharsets.UTF_8));
-                }
+            java.io.File f = appLogFile != null ? appLogFile : logFile;
+            if (f != null && f.length() > 4L * 1024 * 1024) {
+                LOG_QUEUE.offer(ROTATE_SENTINEL);   // 让写线程自己关→改名→重开
             }
         } catch (Exception ignored) {
         }
@@ -2475,6 +2560,7 @@ public class MainActivity extends Activity {
         watchdogStarted = true;
         Thread t = new Thread(() -> {
             int fails = 0;
+            try {
             while (!Thread.currentThread().isInterrupted() && !isFinishing() && !isDestroyed()) {
                 try {
                     Thread.sleep(5_000);
@@ -2499,6 +2585,9 @@ public class MainActivity extends Activity {
                         });
                     }
                 }
+            }
+            } finally {
+                watchdogStarted = false;   // 任何退出路径都复位
             }
         }, "dsh-watchdog");
         t.setDaemon(true);

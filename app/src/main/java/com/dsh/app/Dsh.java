@@ -743,6 +743,8 @@ public final class Dsh {
         } catch (Exception ignored) { }
 
         final StringBuilder out = new StringBuilder();
+        final boolean[] truncatedFlag = new boolean[1];
+        final int[] keptBytes = new int[1];
         // 读放在独立线程里，主线程只负责等超时；否则命令无输出时 readLine() 先卡住
         Thread readerThread = new Thread(() -> {
             try (java.io.BufferedReader reader = new java.io.BufferedReader(
@@ -750,9 +752,15 @@ public final class Dsh {
                             java.nio.charset.StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    // 超限只停累积，不能关流：关掉 stdout 子进程会收 SIGPIPE 而死
+                    int bytes = line.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
                     synchronized (out) {
-                        out.append(line).append('\n');
-                        if (out.length() > 200_000) break;
+                        if (keptBytes[0] + bytes > 200_000) {
+                            truncatedFlag[0] = true;
+                        } else {
+                            out.append(line).append('\n');
+                            keptBytes[0] += bytes;
+                        }
                     }
                 }
             } catch (Exception ignored) { }
@@ -779,6 +787,7 @@ public final class Dsh {
             Thread.currentThread().interrupt();
         }
         synchronized (out) {
+            if (truncatedFlag[0]) out.append("\n[输出过长，已截断]\n");
             return out.toString();
         }
     }
@@ -797,6 +806,42 @@ public final class Dsh {
         target.setExecutable(true, false);
     }
 
+    // 跨块解码用：把上一块末尾不完整的字节留到下一块
+    private final java.nio.ByteBuffer decodeBuf = java.nio.ByteBuffer.allocate(16384);
+    private final java.nio.charset.CharsetDecoder decoder =
+            StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE);
+
+    /**
+     * 按 UTF-8 解码一块字节。切在汉字中间时，不完整的尾部会留在 decodeBuf 里，
+     * 下次拼上再解——直接 new String(chunk) 会在每块边界吐 U+FFFD。
+     */
+    private synchronized String decodeChunk(byte[] chunk, int n) {   // 两代 watch 可能同时在跑
+        StringBuilder out = new StringBuilder();
+        try {
+            // 上一块若留下超过窗口的残留（并发/异常），先丢掉，绝不能让 put 溢出
+            if (decodeBuf.remaining() < n) decodeBuf.clear();
+            decodeBuf.put(chunk, 0, n);
+            decodeBuf.flip();
+            java.nio.CharBuffer cb = java.nio.CharBuffer.allocate(decodeBuf.remaining() + 16);
+            java.nio.charset.CoderResult r = decoder.decode(decodeBuf, cb, false);
+            while (r.isOverflow()) {
+                cb.flip();
+                out.append(cb);
+                cb = java.nio.CharBuffer.allocate(decodeBuf.remaining() + 16);
+                r = decoder.decode(decodeBuf, cb, false);
+            }
+            cb.flip();
+            out.append(cb);
+        } catch (Exception e) {
+            decodeBuf.clear();
+        } finally {
+            decodeBuf.compact();      // 未解完的字节留到下一块
+        }
+        return out.toString();
+    }
+
     /** 跟着日志文件读（输出已重定向到文件），从里面抓鉴权链接并驱动退出处理。 */
     private void watch(java.io.File outFile, Listener listener, long my) {
         Process proc;
@@ -807,42 +852,47 @@ public final class Dsh {
         boolean authSent = false;
         long pos = 0;
         StringBuilder carry = new StringBuilder();
+        java.io.RandomAccessFile raf = null;
         try {
-            // 从当前文件末尾开始（之前的内容属于上一次运行）
             if (outFile.isFile()) pos = outFile.length();
-            byte[] chunk = new byte[8192];
+            byte[] chunk = new byte[64 * 1024];   // 一次多读点：原来 8KB×4 次/秒 上限才 32KB/s
             while (true) {
                 boolean done = !proc.isAlive();
                 long len = outFile.length();
                 if (len > pos) {
-                    try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(outFile, "r")) {
-                        raf.seek(pos);
-                        int n = raf.read(chunk);
-                        if (n > 0) {
-                            pos += n;
-                            carry.append(new String(chunk, 0, n, StandardCharsets.UTF_8));
-                            int nl;
-                            while ((nl = carry.indexOf("\n")) >= 0) {
-                                String line = carry.substring(0, nl).replace("\r", "");
-                                carry.delete(0, nl + 1);
-                                listener.onLine(line);
-                                if (!authSent) {
-                                    Matcher matcher = AUTH.matcher(line);
-                                    if (matcher.find()) {
-                                        authSent = true;
-                                        listener.onAuth(matcher.group());
-                                    }
+                    if (raf == null) raf = new java.io.RandomAccessFile(outFile, "r");
+                    raf.seek(pos);
+                    int n;
+                    // 一次把积压的都读完，不睡觉
+                    while ((n = raf.read(chunk)) > 0) {
+                        pos += n;
+                        carry.append(decodeChunk(chunk, n));
+                        int nl;
+                        while ((nl = carry.indexOf("\n")) >= 0) {
+                            String line = carry.substring(0, nl).replace("\r", "");
+                            carry.delete(0, nl + 1);
+                            // 旧代际的 watcher 收尾期间不要再往 UI 推
+                            if (gen != my) break;
+                            listener.onLine(line);
+                            if (!authSent) {
+                                Matcher matcher = AUTH.matcher(line);
+                                if (matcher.find()) {
+                                    authSent = true;
+                                    listener.onAuth(matcher.group());
                                 }
                             }
-                            if (carry.length() > 8192) carry.setLength(0);
                         }
+                        if (gen != my) break;
                     }
+                    if (carry.length() > 64 * 1024) carry.setLength(0);
                 } else if (len < pos) {
+                    if (raf != null) { try { raf.close(); } catch (Exception ignored) { } raf = null; }
                     pos = 0;            // 文件被截断/重写
                 }
+                if (gen != my && done) break;
                 if (done && len <= pos) break;
                 try {
-                    Thread.sleep(250);
+                    Thread.sleep(done ? 50 : 200);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
@@ -850,6 +900,8 @@ public final class Dsh {
             }
         } catch (Exception e) {
             if (gen == my) Log.w(TAG, "tail 日志结束: " + e.getMessage());
+        } finally {
+            if (raf != null) { try { raf.close(); } catch (Exception ignored) { } }
         }
         int code;
         try {
@@ -862,38 +914,6 @@ public final class Dsh {
         listener.onExit(code);
     }
 
-    private void pump(Listener listener, long my) {
-        Process proc;
-        synchronized (this) {
-            proc = process;
-        }
-        if (proc == null) return;
-        boolean authSent = false;
-        try (BufferedReader in = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = in.readLine()) != null) {
-                listener.onLine(line);
-                if (!authSent) {
-                    Matcher matcher = AUTH.matcher(line);
-                    if (matcher.find()) {
-                        authSent = true;
-                        listener.onAuth(matcher.group());
-                    }
-                }
-            }
-        } catch (IOException e) {
-            if (gen == my) Log.w(TAG, "读 stdout 结束: " + e.getMessage());
-        }
-        int code;
-        try {
-            code = proc.waitFor();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return;
-        }
-        if (gen != my) return;
-        listener.onExit(code);
-    }
 
     /** 扫 /proc，杀掉本 app uid 下命令行含 libproot / dsh 的残留进程。 */
     static void killStrays(Context ctx) {
