@@ -60,11 +60,11 @@ DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不
 
 2. 预留 2 GB 空余 · 全新安装后实测约 1.7 GB，之后随缓存慢慢涨
 
-   - APK 自身 309 MB
+   - APK 自身 302 MB
 
-   - `node_modules`（dsh 本体和依赖）872 MB
+   - `node_modules`（dsh 本体和依赖）302 MB
 
-   - 系统库和命令行工具 89 MB
+   - 系统库和命令行工具 302 MB
 
    - 工作区、dex、缓存这些剩下几百 MB
 
@@ -88,7 +88,7 @@ DeepSeek Harness 的 Android 版，装好后 node 进程跑在手机本地，不
 
 
 
-1. 从 [Releases](https://github.com/Fangnai-byte/FNDSH/releases/latest) 下 `FNDSH-x.y.z-debug.apk`
+1. 从 [Releases](https://github.com/Fangnai-byte/FNDSH/releases/latest) 下 `FNDSH-x.y.z-release.apk`
 
 
 2. 装上后第一次打开要等两三分钟，它在解包运行时，别切走
@@ -351,41 +351,18 @@ token 每次重启都会变，换网络 IP 也会变 · 不想让人连了，点
 
 ## 自己出包
 
-
-
-
-
-需要 JDK 21、Android SDK（compileSdk 37）、NDK r27
-
-
-
-
+需要 JDK 21、Android SDK（compileSdk 37）
 
 ```bash
-
-
 export JAVA_HOME=/path/to/jdk-21
-
-
-./gradlew :app:assembleDebug
-
-
+./gradlew :app:assembleRelease
 ```
 
+运行时资产（`offline-rootfs.bin`、`dsh-runtime.bin`、`plugins.bin` 等，加起来约 302 MB）体积太大没进仓库，要自己出包得先从 [Releases](https://github.com/Fangnai-byte/FNDSH/releases) 下载一份 APK 解包取出，或者联系维护者
 
+签名材料同样没进仓库 · 在 `gradle.properties` 里写 `fndshStoreFile`、`fndshStorePassword`、`fndshKeyAlias`、`fndshKeyPassword`（注意是驼峰无点）
 
-
-
-运行时资产将近 400 MB，没放进仓库 · 只是想用的话直接下 Release 的 APK
-
-
-
-
-
-仓库里没有 keystore · 出正式包时在 `gradle.properties` 里写 `fndsh.storeFile`、`storePassword`、`keyAlias`、`keyPassword`，不写就用 debug 签名
-
-
-
+不写这些也能编过，但产出的是**未签名包，装不上**，只能用来验证编译
 
 
 ## 许可
