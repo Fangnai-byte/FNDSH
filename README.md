@@ -770,3 +770,7 @@ App 代码 MIT，见 [LICENSE](LICENSE)
 ## 版本变化
 
 每个版本改了什么写在 [Releases](https://github.com/Fangnai-byte/FNDSH/releases) 里，README 不再重复
+
+## 许可证
+
+MIT · 版权归 Fangnai-byte · 完整文本见 [LICENSE](LICENSE)
