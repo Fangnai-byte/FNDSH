@@ -1,7 +1,6 @@
 package com.dsh.app;
 
 import android.content.Context;
-import android.net.Uri;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -9,7 +8,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -26,7 +24,6 @@ import java.util.zip.ZipOutputStream;
  * node_modules 那类东西由 APK 里的运行时提供，没必要进备份（否则几百 MB）。
  */
 final class Backup {
-    private static final String TAG = "DSHApp";
     /** 相对 rootfs 的数据目录。 */
     private static final String[] DATA_DIRS = {"root/.dsh", "root/dsh"};
     private static final long MAX_ENTRY = 64L * 1024 * 1024;
@@ -138,13 +135,5 @@ final class Backup {
         String rel = path.startsWith(rootPath) ? path.substring(rootPath.length()) : path;
         while (rel.startsWith("/") || rel.startsWith("\\")) rel = rel.substring(1);
         return rel.replace('\\', '/');
-    }
-
-    static String readText(InputStream in) throws IOException {
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buffer = new byte[4096];
-        int n;
-        while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
-        return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 }

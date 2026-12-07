@@ -88,14 +88,6 @@ final class InjectedCss {
             [class*="_markdown"] code, .dshapp-msg code { color: #F6C7A8 !important; }
             [class*="_markdown"] a, .dshapp-msg a { color: #F2A08C !important; }
 
-            /* 用户消息：只去掉气泡底色 */
-            [class*="_userRow"], [class*="_userRow"] > *, [class*="_userRow"] > * > * {
-              background-color: transparent !important;
-              background-image: none !important;
-              box-shadow: none !important;
-              border-color: transparent !important;
-            }
-
             .dshapp-msg {
               background-color: rgba(255, 245, 250, 0.26) !important;
               -webkit-backdrop-filter: none !important;
@@ -185,11 +177,6 @@ final class InjectedCss {
     /** 各注入块的开关（调试用）：files/<name> 存在则跳过该块。 */
     static boolean on(java.io.File dir, String block) {
         return dir == null || !new java.io.File(dir, "no-" + block).exists();
-    }
-
-    /** 兼容旧调用：全部开启。 */
-    static String js() {
-        return js(null);
     }
 
     /** document-start 阶段执行：垫片 + 样式 + 消息玻璃 + 抽屉玻璃 + 上传诊断。 */

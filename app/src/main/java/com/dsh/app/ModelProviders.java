@@ -35,13 +35,6 @@ public final class ModelProviders {
         public String api;
         public String baseURL;
         public final List<String> modelIds = new ArrayList<>();
-
-        public String summary() {
-            StringBuilder sb = new StringBuilder();
-            sb.append(displayName == null || displayName.isEmpty() ? key : displayName);
-            sb.append("  ·  ").append(modelIds.isEmpty() ? "（未列模型）" : modelIds.get(0));
-            return sb.toString();
-        }
     }
 
     private ModelProviders() { }

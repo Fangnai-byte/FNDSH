@@ -207,12 +207,6 @@ public final class Dsh {
         }
     }
 
-    /** 若同名 .elf 备份存在，说明这个二进制已被包装成脚本，真身是 .elf。 */
-    private static String pick(String path) {
-        File elf = new File(path + ".elf");
-        return elf.isFile() ? elf.getAbsolutePath() : path;
-    }
-
     /**
      * Android 的 W^X：App 域不允许 execve 任何位于 /data 的 ELF（EACCES）。
      * 所以把 rootfs 里的可执行文件换成脚本：真身改名 xxx.elf，脚本负责用 ld.so 拉起。
@@ -485,32 +479,6 @@ public final class Dsh {
     }
 
     /**
-     * dsh 自带的 ripgrep 是 glibc 的，App 域跑不了（SIGSYS/EACCES）。
-     * 每次启动都重建符号链接，指向当前 nativeLibraryDir 里的 bionic 版 librg.so
-     * （App 升级后 nativeLibraryDir 会变，旧链接会失效）。
-     */
-    static void fixRipgrep(File root, String nativeDir) {
-        File ourRg = new File(nativeDir, "librg.so");
-        if (!ourRg.isFile()) return;
-        File rg = new File(root,
-                "usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules"
-                        + "/@vscode/ripgrep-linux-arm64/bin/rg");
-        try {
-            File dir = rg.getParentFile();
-            if (dir != null && !dir.isDirectory()) dir.mkdirs();
-            File bak = new File(rg.getAbsolutePath() + ".glibc");
-            if (rg.exists() && !java.nio.file.Files.isSymbolicLink(rg.toPath()) && !bak.isFile()) {
-                rg.renameTo(bak);
-            }
-            if (java.nio.file.Files.isSymbolicLink(rg.toPath()) || rg.exists()) rg.delete();
-            java.nio.file.Files.createSymbolicLink(rg.toPath(), ourRg.toPath());
-            Log.i("DSHApp", "rg -> " + ourRg.getAbsolutePath());
-        } catch (Exception e) {
-            Log.w("DSHApp", "rg 链接失败: " + e);
-        }
-    }
-
-    /**
      * 诊断：在 App 自己的进程域里用 node 的 child_process.spawn 起 bash，
      * 把真实 errno 打进 app.log。只在 files/dbg-spawn 存在时执行。
      */
@@ -518,13 +486,9 @@ public final class Dsh {
         File flag = new File(ctx.getFilesDir(), "dbg-spawn");
         if (!flag.isFile()) return;
         String r = root.getAbsolutePath();
-        String r2 = r;
-        String nd = nativeDir;
-        String nd2 = nativeDir;
-        String nd3 = nativeDir;
         String code = "const{spawn}=require('node:child_process');"
                 + "const env=Object.assign({},process.env,{PATH:'/system/bin:/system/xbin'});"
-                + "const p=spawn('" + nd3 + "/libbash.so',['-c','ls -1 / | head -3; echo ---; which ls; grep -c . /proc/version; echo TOOLBOX-OK'],{env:env});"
+                + "const p=spawn('" + nativeDir + "/libbash.so',['-c','ls -1 / | head -3; echo ---; which ls; grep -c . /proc/version; echo TOOLBOX-OK'],{env:env});"
                 + "p.on('error',e=>console.log('ERR '+e.code));"
                 + "p.stdout.on('data',d=>console.log('[out] '+String(d).trim().replace(/\\n/g,' | ')));"
                 + "p.stderr.on('data',d=>console.log('[err] '+String(d).trim().slice(0,200)));"
