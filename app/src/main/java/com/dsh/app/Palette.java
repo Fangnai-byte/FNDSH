@@ -6,8 +6,6 @@ import android.graphics.Color;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Properties;
 
 /**
@@ -168,8 +166,6 @@ public final class Palette {
                 Color.red(c), Color.green(c), Color.blue(c), alpha);
     }
 
-    String cssPlaceholder() { return rgba(text, 0.55f); }
-
     String cssCardSoft() { return rgba(bg1, 0.62f); }
 
     /** 正文文字色：底色暗就给浅字，底色亮就给深字。 */
@@ -194,20 +190,4 @@ public final class Palette {
     String cssBg3() { return rgba(bg3, 0.95f); }
     String cssAccent() { return rgba(accent, 1f); }
     String cssText() { return rgba(text, 1f); }
-
-    /** 生成要注入的 CSS：只覆盖配色令牌，其余交给原来的主题。 */
-    String css() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("html,body,:root{")
-                .append("--dsw-alias-bg-layer-1:").append(rgba(bg1, 0.90f)).append(" !important;")
-                .append("--dsw-alias-bg-layer-2:").append(rgba(bg2, 0.93f)).append(" !important;")
-                .append("--dsw-alias-bg-layer-3:").append(rgba(bg3, 0.95f)).append(" !important;")
-                .append("--dsw-menu-surface-fill:").append(rgba(bg2, 0.93f)).append(" !important;")
-                .append("--dsw-alias-brand-primary:").append(rgba(accent, 1f)).append(" !important;")
-                .append("--dsw-alias-text-1:").append(rgba(text, 1f)).append(" !important;")
-                .append("--dsw-alias-file-diff-added-bg:").append(rgba(accent, 0.16f)).append(" !important;")
-                .append("}");
-        sb.append("[class*=\"_primary\"],[class*=\"_accent\"]{color:").append(rgba(accent, 1f)).append("!important;}");
-        return sb.toString();
-    }
 }

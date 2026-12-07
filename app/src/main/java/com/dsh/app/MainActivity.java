@@ -9,7 +9,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
@@ -19,7 +18,6 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -44,7 +42,6 @@ public class MainActivity extends Activity {
     private ScrollView logBox;
     private View splashView;
     private TextView splashStage;
-    private ProgressBar splashBar;
     private View splashSpark;
     private android.animation.ValueAnimator splashAnim;
     private volatile boolean splashDismissed;
@@ -59,7 +56,6 @@ public class MainActivity extends Activity {
     private File appLogFile;
     private boolean expanded = true;
     private boolean authSeen;
-    private boolean patchedReload;
     private boolean appForeground;
     private volatile String lanUrl;
     /** dsh 打印的带 token 鉴权地址，用来给电脑/平板复制。 */
@@ -77,10 +73,8 @@ public class MainActivity extends Activity {
                 || url.startsWith("http://127.0.0.1:" + Dsh.PORT + "/")
                 || url.startsWith("http://localhost:" + Dsh.PORT + "/");
     }
-    private volatile boolean resumeCheckPending;
     private volatile long bootStartedAt;
     private static volatile boolean watchdogStarted;
-    private static volatile Thread watchdogThread;
     /** 悬浮条当前归属的会话：多个会话同时生成时只让一个占用，避免来回抢。 */
     private volatile String overlayOwner = "";
     private volatile long overlayOwnerAt;
@@ -178,10 +172,6 @@ public class MainActivity extends Activity {
             menuBtn.setTextColor(Color.parseColor("#EDEDF2"));
             menuBtn.setGravity(android.view.Gravity.CENTER);
         }
-        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-        bg.setColor(Color.parseColor("#CC1C1C22"));
-        bg.setStroke(1, Color.parseColor("#33FFFFFF"));
         menuBtn.setAlpha(0.72f);
         menuBtn.setOnClickListener(v -> showMenu());
         menuBtn.setOnLongClickListener(v -> { onBackPressed(); return true; });
@@ -767,40 +757,6 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    /** 生成完成推一条系统通知，点开回到 App。 */
-    private void notifyDone(String session) {
-        try {
-            android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
-            if (nm == null) return;
-            String ch = "fndsh-done";
-            if (android.os.Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(ch) == null) {
-                android.app.NotificationChannel c = new android.app.NotificationChannel(
-                        ch, "生成完成", android.app.NotificationManager.IMPORTANCE_DEFAULT);
-                nm.createNotificationChannel(c);
-            }
-            if (android.os.Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
-            android.content.Intent it = new android.content.Intent(this, MainActivity.class);
-            it.addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
-                    this, 0, it, android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
-            String title = (session == null || session.isEmpty()) ? "回复好了" : "回复好了 · " + session;
-            android.app.Notification n = new android.app.Notification.Builder(this, ch)
-                    .setSmallIcon(android.R.drawable.stat_notify_chat)
-                    .setContentTitle(title)
-                    .setContentText("点开看内容")
-                    .setAutoCancel(true)
-                    .setContentIntent(pi)
-                    .build();
-            nm.notify(1001, n);
-        } catch (Exception e) {
-            appendLog("[notify] 发通知失败 " + e);
-        }
-    }
-
     /** 把当前壁纸存一份到 files/wallpapers/，只留最近 5 张。 */
     private void archiveCurrentWallpaper(java.io.File themed) {
         if (themed == null || !themed.isFile()) return;
@@ -1286,9 +1242,7 @@ public class MainActivity extends Activity {
 
         btnModels.setOnClickListener(v -> {
             String url = etUrl.getText().toString().trim();
-            String key = etKey.getText().toString().trim().isEmpty()
-                    ? etSecret.getText().toString().trim()
-                    : etSecret.getText().toString().trim();
+            String key = etSecret.getText().toString().trim();
             if (url.isEmpty()) { toast("先填接口地址"); return; }
             toast("正在拉取模型列表…");
             new Thread(() -> {
@@ -1402,27 +1356,9 @@ public class MainActivity extends Activity {
         return out;
     }
 
-    /** 把密钥写进 .credentials.yaml 的 refs（合并，不覆盖别的条目）。 */
     /**
-     * 写密钥：读出现有 refs，改一条，整体重建。
-     * 之前用"字符串里有没有 refs:"判断，容易写出两个 refs 块，dsh 解析直接失败。
-     */
-    /**
-     * 改一个凭证：只动 refs 段里对应的那一行，其余内容（尤其 records 段）原样保留。
-     * records 的键必须是 "<scope>/<id>"，把它和 refs 混在一起会让 dsh 解析失败。
-     */
-    /**
-     * 不再写 .credentials.yaml。
-     * 那个文件由 dsh 自己维护（带锁、0600、records 是嵌套映射），
-     * App 直接改会把它写坏，导致 credentials 插件不加载、十几个插件起不来。
-     * 密钥请在 dsh 界面里填。
-     */
-    /**
-     * 改写 .credentials.yaml 的一个 refs 条目。
+     * 把密钥写进 .credentials.yaml 的 refs 段。
      * 写之前先停 dsh —— 它自己也在写这个文件，并发会写出半截 records。
-     */
-    /**
-     * 把密钥写进 refs 段。
      * 只做单行编辑：找到 `refs:` 那一行，段内同名键就替换，没有就追加在段末；
      * 其它内容（尤其 records 段的嵌套映射）一个字节都不动。
      * 写完把文件权限收回 0600 —— dsh 会拒绝 group/other 可读的凭证文件。
@@ -1841,9 +1777,6 @@ public class MainActivity extends Activity {
     /** 原生首页：会话列表 + 新建会话。会话从页面 DOM 抓，点击时点回同一个节点。 */
     private void showHome() {
         appendLog("[home] open");
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundColor(Color.parseColor("#140F0C"));
 
         homeList = new LinearLayout(this);
         homeList.setOrientation(LinearLayout.VERTICAL);
@@ -1960,7 +1893,6 @@ public class MainActivity extends Activity {
             return;
         }
         for (int i = 0; i < arr.length(); i++) {
-            final int idx = i;
             final String title;
             try {
                 title = arr.getString(i);
@@ -2615,39 +2547,6 @@ public class MainActivity extends Activity {
                 });
     }
 
-    /** 旧兜底（0.1.5 用过，实际会破坏同源，已停用，保留代码便于以后参考）。 */
-    private void reloadPatched(String url) {
-        if (patchedReload) return;
-        patchedReload = true;
-        new Thread(() -> {
-            try {
-                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                c.setConnectTimeout(10_000);
-                c.setReadTimeout(20_000);
-                c.setInstanceFollowRedirects(true);
-                String cookie = android.webkit.CookieManager.getInstance().getCookie(url);
-                appendLog("[fallback] 自己取首页，cookie=" + (cookie == null ? "无" : "有"));
-                if (cookie != null) c.setRequestProperty("Cookie", cookie);
-                int code = c.getResponseCode();
-                if (code != 200) {
-                    appendLog("[fallback] 取首页失败 HTTP " + code);
-                    return;
-                }
-                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
-                try (java.io.InputStream in = c.getInputStream()) {
-                    byte[] chunk = new byte[16 * 1024];
-                    int n;
-                    while ((n = in.read(chunk)) > 0) buffer.write(chunk, 0, n);
-                }
-                String html = Polyfills.inject(new String(buffer.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
-                appendLog("[fallback] 注入后 " + html.length() + " 字节，用 base URL 重新加载");
-                ui(() -> web.loadDataWithBaseURL(baseUrl() + "/", html, "text/html", "utf-8", null));
-            } catch (Exception e) {
-                appendLog("[fallback] 失败: " + e);
-            }
-        }, "dsh-fallback").start();
-    }
-
     private void setExpanded(boolean expand) {
         expanded = expand;
         logBox.setVisibility(expand ? View.VISIBLE : View.GONE);
@@ -3042,7 +2941,6 @@ public class MainActivity extends Activity {
             }
         }, "dsh-watchdog");
         t.setDaemon(true);
-        watchdogThread = t;
         t.start();
     }
     /** 发一个真实的 HTTP 请求判断服务是否活着（只看 connect 不够：backlog 满时握手也会成功）。 */

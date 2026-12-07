@@ -159,11 +159,6 @@ public final class OverlayWindow {
 
     void setOnStop(Runnable r) { this.onStop = r; }
 
-    /** 兼容旧调用 */
-    void showDone() {
-        showDone(null);
-    }
-
     void hide() {
         main.post(() -> {
             main.removeCallbacks(collapseTask);

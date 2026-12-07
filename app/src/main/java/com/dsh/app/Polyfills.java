@@ -21,9 +21,6 @@ final class Polyfills {
                     + "var args=[].slice.call(arguments,1);"
                     + "return new this(function(r,j){try{r(fn.apply(undefined,args));}catch(e){j(e);}});}});}";
 
-    /** 兼容：Promise 段 = withResolvers + try。 */
-    static final String PROMISE = WITH_RESOLVERS + PROMISE_TRY;
-
     static final String GROUP =
             "if(typeof Object.groupBy!=='function'){"
                     + "Object.defineProperty(Object,'groupBy',{configurable:true,writable:true,value:function(items,cb){"
@@ -51,7 +48,7 @@ final class Polyfills {
                     + "if(self.has(v))r.delete(v);else r.add(v);});return r;};"
                     + "sp.isSubsetOf=function(o){for(var v of this){if(!o.has(v))return false;}return true;};"
                     + "sp.isSupersetOf=function(o){for(var v of o){if(!this.has(v))return false;}return true;};"
-                    + "sp.isDisjointFrom=function(o){for(var v of o){if(o.has(v))return false;}return true;};}";
+                    + "sp.isDisjointFrom=function(o){for(var v of o){if(this.has(v))return false;}return true;};}";
 
     static final String RESPONSE_BYTES =
             "if(typeof Response!=='undefined'&&typeof Response.prototype.bytes!=='function'){"

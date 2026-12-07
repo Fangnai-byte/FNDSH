@@ -37,10 +37,6 @@ public final class Bootstrap {
         return new File(ctx.getFilesDir(), "linux/" + name);
     }
 
-    public static boolean isReady(Context ctx) {
-        return marker(ctx, ".rootfs-ok").isFile() && marker(ctx, ".runtime-ok-v3").isFile();
-    }
-
     public static void ensure(Context ctx, Status status) throws IOException {
         File root = rootfs(ctx);
         File linux = root.getParentFile();
@@ -229,48 +225,9 @@ public final class Bootstrap {
     }
 
     /**
-     * 幂等补丁链：每次启动都跑，很便宜（都是字符串比对），但不跑会让功能静默失效。
-     * 快路径（运行时已解包）也必须调用这里。
-     */
-    /**
-     * dsh 要求 .credentials.yaml 顶层带 version: 1。老文件是扁平格式，
-     * 会让 credentials 插件加载失败，连带十几个插件等不到 connection 服务。
-     * 这里在每次启动时补上，缺什么补什么。
-     */
-    /**
-     * 凭证文件修复。
-     * dsh 的 .credentials.yaml 分两段，键格式不同：
-     *   refs:    键是普通变量名 DEEPSEEK_API_KEY
-     *   records: 键必须是 <scope>/<id>
-     * 之前 App 重建文件时把 records 的条目写成了变量名，dsh 每次启动都 parseRecords 报错，
-     * 连带 credentials 插件和后面十几个插件全起不来。这里把非法条目清掉。
-     */
-    /**
-     * 凭证文件归一。
-     * 之前的版本反复重建这个文件，留下了重复的顶层键（version / refs 各两份），
-     * dsh 报 DUPLICATE_KEY 后 credentials 插件直接不加载。
-     * 这里按段落重排：version 固定在最前，refs / records 各保留一份，子键去重（后者胜出）。
-     */
-    /**
-     * 凭证文件检查。
-     * 这个文件 dsh 有自己的一套写入（带锁、带 0600 权限、records 是嵌套映射）。
-     * App 之前反复重建，把它拍平成 `key: value`，dsh 报 "must be a mapping" 后
-     * credentials 插件不再加载——连带十几个插件起不来。
-     * 现在只做一件事：发现被拍平的 records（值不是映射）就整个删掉，让 dsh 重建。
-     * 之后 App 不再写这个文件。
-     */
-    /**
-     * 凭证文件检查：只修“被拍平”的 records，修不了就删掉让 dsh 重建。
-     * records 的条目必须是嵌套映射，App 早前把它写成 `key: value` 标量，
-     * dsh 报 "must be a mapping" 后 credentials 插件不再加载，连带十几个插件起不来。
-     * 从现在起 App 不再写这个文件。
-     */
-    /** 凭证文件只做检查：records 被拍平成标量就删掉，让 dsh 重建。App 不再写它。 */
-    /** 凭证文件只做体检：发现被拍平的 records（含 "/" 的键带标量值）就删掉，让 dsh 重建。 */
-    /**
      * 凭证文件体检。records 的每个条目必须是映射（key 下面还有缩进更深的子行）。
      * 只要出现「带 / 的键，但后面没有更深缩进的子行」，就说明文件被拍平过，
-     * 直接删掉让 dsh 重建。App 不再写这个文件。
+     * 直接删掉让 dsh 重建。
      */
     private static void ensureCredentialsLayout(File root) {
         try {

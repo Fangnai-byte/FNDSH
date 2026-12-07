@@ -1,8 +1,5 @@
 package com.dsh.app;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
 /** 极简 Markdown → HTML（够渲染第三方许可这种文档：标题/列表/代码/粗体/链接/分隔线）。 */
 final class Markdown {
     private Markdown() { }
